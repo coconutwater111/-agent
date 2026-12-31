@@ -4,7 +4,7 @@
 """
 import json
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -46,6 +46,32 @@ class Question(BaseModel):
     question: str
 
 
+class Login(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class AccountCreation(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=256)
+    role: str
+    person: str | None = None
+
+
+@app.middleware("http")
+async def protect_authenticated_writes(request: Request, call_next):
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        session = auth.get_local_session(request)
+        if session and not auth.verify_csrf(request, session):
+            response = JSONResponse({"detail": "CSRF 驗證失敗。"}, status_code=403)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.exception_handler(agent.AgentError)
 def agent_failed(_: Request, error: agent.AgentError):
     return JSONResponse({"detail": str(error)}, status_code=502)
@@ -83,6 +109,93 @@ def classify_ingested_document(doc_id: str) -> dict:
 @app.get("/")
 def page():
     return FileResponse(data.HERE / "index.html")
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    principal = auth.current_principal(request)
+    if principal is None:
+        return {"authenticated": False}
+    return {
+        "authenticated": True,
+        "username": principal.subject,
+        "role": next(iter(principal.roles), ""),
+        "person": principal.person,
+    }
+
+
+@app.post("/api/auth/login")
+def account_login(body: Login, request: Request, response: Response):
+    if not auth.login_origin_allowed(request):
+        raise HTTPException(403, "登入來源驗證失敗。")
+    session_token, csrf_token, account = auth.login(request, body.username, body.password)
+    response.set_cookie(
+        auth.SESSION_COOKIE_NAME,
+        session_token,
+        max_age=auth.SESSION_TTL_SECONDS,
+        expires=auth.SESSION_TTL_SECONDS,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+    response.set_cookie(
+        auth.CSRF_COOKIE_NAME,
+        csrf_token,
+        max_age=auth.SESSION_TTL_SECONDS,
+        expires=auth.SESSION_TTL_SECONDS,
+        path="/",
+        secure=True,
+        httponly=False,
+        samesite="strict",
+    )
+    return {"authenticated": True, **account}
+
+
+@app.post("/api/auth/logout")
+def account_logout(request: Request, response: Response):
+    auth.revoke_session(request)
+    response.delete_cookie(
+        auth.SESSION_COOKIE_NAME,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+    response.delete_cookie(
+        auth.CSRF_COOKIE_NAME,
+        path="/",
+        secure=True,
+        httponly=False,
+        samesite="strict",
+    )
+    return {"authenticated": False}
+
+
+@app.get("/api/auth/accounts")
+def list_accounts(request: Request):
+    auth.require_permission(request, "accounts:manage")
+    return {"accounts": data.list_accounts()}
+
+
+@app.post("/api/auth/accounts", status_code=201)
+def add_account(body: AccountCreation, request: Request):
+    principal = auth.require_permission(request, "accounts:manage")
+    try:
+        account = auth.create_account(
+            body.username,
+            body.password,
+            body.role,
+            body.person,
+            created_by=principal.subject,
+        )
+    except ValueError as error:
+        status_code = 409 if "已使用" in str(error) else 400
+        raise HTTPException(status_code, str(error)) from error
+    return {
+        key: account[key]
+        for key in ("account_id", "username", "role", "person", "active", "created_at", "created_by")
+    }
 
 
 @app.get("/api/data")
@@ -258,10 +371,22 @@ def integrity_review(doc_id: str, body: IntegrityReview, request: Request):
 
 @app.post("/api/ask")
 def ask(body: Question, request: Request):
-    principal = auth.require_permission(request, "documents:read_assigned")
-    if not principal.person or body.person != principal.person:
-        raise HTTPException(403, "只能查詢登入身分所屬的收件公文。")
-    allowed_doc_ids = (
-        None if "*" in principal.document_ids else set(principal.document_ids)
-    )
-    return agent.ask(principal.person, body.question, allowed_doc_ids=allowed_doc_ids)
+    principal = auth.require_principal(request)
+    if "documents:read_assigned" in principal.permissions:
+        if not principal.person or body.person != principal.person:
+            raise HTTPException(403, "只能查詢登入身分所屬的收件公文。")
+        allowed_doc_ids = (
+            None if "*" in principal.document_ids else set(principal.document_ids)
+        )
+    elif (
+        "documents:ask_as_any" in principal.permissions
+        and "documents:read_all" in principal.permissions
+        and body.person in data.PEOPLE
+    ):
+        allowed_doc_ids = {
+            document["id"] for document in auth.visible_documents(principal)
+            if document["sent_to"] == body.person
+        }
+    else:
+        raise HTTPException(403, "目前身分沒有查詢收文的權限。")
+    return agent.ask(body.person, body.question, allowed_doc_ids=allowed_doc_ids)

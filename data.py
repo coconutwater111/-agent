@@ -140,6 +140,37 @@ def _ensure_schema():
             conn.execute(
                 "create index if not exists classification_runs_doc_id on classification_runs(doc_id, run_id)"
             )
+            conn.execute("""create table if not exists auth_accounts (
+                account_id text primary key,
+                username text not null collate nocase unique,
+                password_hash text not null,
+                role text not null,
+                person text,
+                active integer not null default 1,
+                created_at text not null,
+                created_by text not null,
+                last_login_at text
+            )""")
+            conn.execute("""create table if not exists auth_sessions (
+                session_hash text primary key,
+                account_id text not null,
+                csrf_hash text not null,
+                created_at integer not null,
+                expires_at integer not null,
+                revoked_at integer,
+                foreign key (account_id) references auth_accounts(account_id)
+            )""")
+            conn.execute(
+                "create index if not exists auth_sessions_account_id on auth_sessions(account_id)"
+            )
+            conn.execute(
+                "create index if not exists auth_sessions_expiry on auth_sessions(expires_at)"
+            )
+            conn.execute("""create table if not exists auth_login_attempts (
+                rate_key text primary key,
+                window_started_at integer not null,
+                failures integer not null
+            )""")
             conn.commit()
             _SCHEMA_READY.add(database)
         except Exception:
@@ -154,6 +185,229 @@ def _connect():
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def account_count(role: str | None = None) -> int:
+    conn = _connect()
+    try:
+        if role is None:
+            row = conn.execute("select count(*) from auth_accounts").fetchone()
+        else:
+            row = conn.execute(
+                "select count(*) from auth_accounts where role = ?", (role,)
+            ).fetchone()
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def get_account(username: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "select * from auth_accounts where username = ? collate nocase",
+            (username,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_account_by_id(account_id: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "select * from auth_accounts where account_id = ?", (account_id,)
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def create_account(
+    *,
+    account_id: str,
+    username: str,
+    password_hash: str,
+    role: str,
+    person: str | None,
+    created_by: str,
+    require_no_admin: bool = False,
+) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        if require_no_admin and conn.execute(
+            "select 1 from auth_accounts where role = 'admin' limit 1"
+        ).fetchone():
+            raise ValueError("已存在管理員帳號；bootstrap 僅可建立第一個管理員。")
+        conn.execute(
+            """insert into auth_accounts (
+                account_id, username, password_hash, role, person,
+                active, created_at, created_by
+            ) values (?, ?, ?, ?, ?, 1, ?, ?)""",
+            (account_id, username, password_hash, role, person, now, created_by),
+        )
+        conn.commit()
+        return get_account_by_id(account_id) or {}
+    except sqlite3.IntegrityError as error:
+        conn.rollback()
+        raise ValueError("帳號名稱已使用。") from error
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def update_account_password_hash(account_id: str, password_hash: str) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute(
+                "update auth_accounts set password_hash = ? where account_id = ?",
+                (password_hash, account_id),
+            )
+    finally:
+        conn.close()
+
+
+def update_account_last_login(account_id: str, timestamp: str) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute(
+                "update auth_accounts set last_login_at = ? where account_id = ?",
+                (timestamp, account_id),
+            )
+    finally:
+        conn.close()
+
+
+def list_accounts() -> list[dict]:
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """select account_id, username, role, person, active, created_at,
+                      created_by, last_login_at
+               from auth_accounts order by username collate nocase"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def create_auth_session(
+    *, session_hash: str, account_id: str, csrf_hash: str, created_at: int, expires_at: int
+) -> None:
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        conn.execute(
+            """delete from auth_sessions
+               where expires_at <= ? or (revoked_at is not null and revoked_at < ?)""",
+            (created_at, created_at - 24 * 60 * 60),
+        )
+        conn.execute(
+            """insert into auth_sessions (
+                session_hash, account_id, csrf_hash, created_at, expires_at
+            ) values (?, ?, ?, ?, ?)""",
+            (session_hash, account_id, csrf_hash, created_at, expires_at),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_auth_session(session_hash: str, now: int) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            """select s.session_hash, s.account_id, s.csrf_hash, s.expires_at,
+                      a.username, a.role, a.person
+               from auth_sessions s
+               join auth_accounts a on a.account_id = s.account_id
+               where s.session_hash = ? and s.revoked_at is null
+                 and s.expires_at > ? and a.active = 1""",
+            (session_hash, now),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def revoke_auth_session(session_hash: str, now: int) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute(
+                """update auth_sessions set revoked_at = ?
+                   where session_hash = ? and revoked_at is null""",
+                (now, session_hash),
+            )
+    finally:
+        conn.close()
+
+
+def login_rate_limited(rate_keys: tuple[str, ...], now: int, window: int, limit: int) -> bool:
+    conn = _connect()
+    try:
+        for key in rate_keys:
+            row = conn.execute(
+                "select window_started_at, failures from auth_login_attempts where rate_key = ?",
+                (key,),
+            ).fetchone()
+            if row and now - row["window_started_at"] < window and row["failures"] >= limit:
+                return True
+        return False
+    finally:
+        conn.close()
+
+
+def record_login_failure(rate_keys: tuple[str, ...], now: int, window: int) -> None:
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        for key in rate_keys:
+            row = conn.execute(
+                "select window_started_at, failures from auth_login_attempts where rate_key = ?",
+                (key,),
+            ).fetchone()
+            if not row or now - row["window_started_at"] >= window:
+                conn.execute(
+                    """insert into auth_login_attempts (rate_key, window_started_at, failures)
+                       values (?, ?, 1)
+                       on conflict(rate_key) do update set
+                         window_started_at = excluded.window_started_at, failures = 1""",
+                    (key, now),
+                )
+            else:
+                conn.execute(
+                    "update auth_login_attempts set failures = failures + 1 where rate_key = ?",
+                    (key,),
+                )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clear_login_failures(rate_keys: tuple[str, ...]) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            conn.executemany(
+                "delete from auth_login_attempts where rate_key = ?",
+                [(key,) for key in rate_keys],
+            )
+    finally:
+        conn.close()
 
 
 def save(doc_id: str, **values):

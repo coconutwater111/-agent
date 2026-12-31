@@ -2,6 +2,7 @@ import hashlib
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +14,7 @@ import app
 import auth
 import data
 import ingestion
+import manage_accounts
 
 
 SAMPLE_TEXT = (
@@ -72,9 +74,10 @@ class IngestionTests(unittest.TestCase):
         self.previous_db = data.DB
         self.previous_upload_dir = data.UPLOAD_DIR
         self.previous_auth_provider = app.app.state.auth_provider
+        app.app.state.auth_provider = None
         data.DB = root / "test.db"
         data.UPLOAD_DIR = root / "uploads"
-        self.client = TestClient(app.app)
+        self.client = TestClient(app.app, base_url="https://testserver")
 
     def tearDown(self):
         self.client.close()
@@ -93,6 +96,21 @@ class IngestionTests(unittest.TestCase):
         )
         app.app.state.auth_provider = _TestProvider(principal)
         return principal
+
+    def create_account(self, username="admin", password="secure-test-passphrase", role="admin", person=None):
+        return auth.create_account(
+            username, password, role, person, created_by="test-setup"
+        )
+
+    def login_account(self, username="admin", password="secure-test-passphrase"):
+        return self.client.post(
+            "/api/auth/login",
+            headers={"Origin": "https://testserver"},
+            json={"username": username, "password": password},
+        )
+
+    def csrf_headers(self):
+        return {"X-CSRF-Token": self.client.cookies.get(auth.CSRF_COOKIE_NAME, "")}
 
     def test_additive_migration_preserves_existing_suggestion(self):
         data.DB.parent.mkdir(parents=True, exist_ok=True)
@@ -603,6 +621,227 @@ class IngestionTests(unittest.TestCase):
         )
         self.assertEqual(answer.status_code, 401)
         self.assertNotIn(SAMPLE_TEXT, answer.text)
+
+    def test_auth_status_and_data_are_closed_until_account_login(self):
+        record, _ = ingestion.ingest("private.txt", SAMPLE_TEXT.encode("utf-8"))
+        status = self.client.get("/api/auth/status")
+        self.assertEqual(status.json(), {"authenticated": False})
+        self.assertEqual(self.client.post("/api/auth/guest").status_code, 404)
+        cross_origin_login = self.client.post(
+            "/api/auth/login",
+            headers={"Origin": "https://evil.example"},
+            json={"username": "admin", "password": "untrusted"},
+        )
+        self.assertEqual(cross_origin_login.status_code, 403)
+        denied = self.client.get("/api/data")
+        self.assertEqual(denied.status_code, 401)
+        self.assertNotIn(SAMPLE_TEXT, denied.text)
+        self.assertNotIn(record["doc_id"], denied.text)
+
+    def test_bootstrap_cli_creates_only_first_full_permission_admin(self):
+        with patch("builtins.input", return_value="First.Admin"), patch(
+            "manage_accounts.getpass.getpass",
+            side_effect=["test-bootstrap-secret-123", "test-bootstrap-secret-123"],
+        ):
+            account = manage_accounts.bootstrap_admin()
+        self.assertEqual(account["username"], "first.admin")
+        self.assertEqual(account["role"], "admin")
+        self.assertNotIn("test-bootstrap-secret-123", account["password_hash"])
+        self.assertTrue(auth.verify_password(account["password_hash"], "test-bootstrap-secret-123"))
+        self.assertEqual(data.account_count("admin"), 1)
+        with self.assertRaisesRegex(ValueError, "已存在管理員"):
+            manage_accounts.bootstrap_admin()
+
+    def test_account_login_uses_generic_errors_and_revocable_secure_session(self):
+        record, _ = ingestion.ingest("private.txt", SAMPLE_TEXT.encode("utf-8"))
+        self.create_account()
+        unknown = self.login_account("not-a-user", "bad-password")
+        wrong_password = self.login_account(password="wrong-password")
+        self.assertEqual(unknown.status_code, 401)
+        self.assertEqual(unknown.json(), wrong_password.json())
+        self.assertNotIn(SAMPLE_TEXT, unknown.text + wrong_password.text)
+        disabled = data.get_account("admin")
+        connection = data._connect()
+        connection.execute(
+            "update auth_accounts set active = 0 where account_id = ?",
+            (disabled["account_id"],),
+        )
+        connection.commit()
+        connection.close()
+        disabled_login = self.login_account()
+        self.assertEqual(disabled_login.status_code, 401)
+        self.assertEqual(disabled_login.json(), wrong_password.json())
+        connection = data._connect()
+        connection.execute(
+            "update auth_accounts set active = 1 where account_id = ?",
+            (disabled["account_id"],),
+        )
+        connection.commit()
+        connection.close()
+
+        login = self.login_account()
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(login.json()["role"], "admin")
+        self.assertNotIn("password", login.json())
+        cookies = login.headers.get_list("set-cookie")
+        session_cookie = next(value.lower() for value in cookies if auth.SESSION_COOKIE_NAME in value)
+        csrf_cookie = next(value.lower() for value in cookies if auth.CSRF_COOKIE_NAME in value)
+        for attribute in ("secure", "httponly", "samesite=strict"):
+            self.assertIn(attribute, session_cookie)
+        self.assertIn("secure", csrf_cookie)
+        self.assertIn("samesite=strict", csrf_cookie)
+        self.assertNotIn("httponly", csrf_cookie)
+        self.assertIn(f"max-age={auth.SESSION_TTL_SECONDS}", session_cookie)
+
+        connection = data._connect()
+        stored_session = connection.execute(
+            "select session_hash, csrf_hash from auth_sessions"
+        ).fetchone()
+        connection.close()
+        self.assertNotEqual(stored_session["session_hash"], self.client.cookies.get(auth.SESSION_COOKIE_NAME))
+        self.assertNotEqual(stored_session["csrf_hash"], self.client.cookies.get(auth.CSRF_COOKIE_NAME))
+        listing = self.client.get("/api/data")
+        self.assertEqual(listing.status_code, 200, listing.text)
+        self.assertEqual(listing.headers["cache-control"], "no-store")
+        self.assertIn(record["doc_id"], {item["id"] for item in listing.json()["docs"]})
+
+        session_token = self.client.cookies.get(auth.SESSION_COOKIE_NAME)
+        logout = self.client.post("/api/auth/logout", headers=self.csrf_headers())
+        self.assertEqual(logout.status_code, 200)
+        replay = TestClient(app.app, base_url="https://testserver")
+        try:
+            denied = replay.get(
+                "/api/data",
+                headers={"Cookie": f"{auth.SESSION_COOKIE_NAME}={session_token}"},
+            )
+            self.assertEqual(denied.status_code, 401)
+            self.assertNotIn(SAMPLE_TEXT, denied.text)
+            denied_write = replay.post(
+                "/api/auth/accounts",
+                headers={"Cookie": f"{auth.SESSION_COOKIE_NAME}={session_token}"},
+                json={
+                    "username": "should-not-exist",
+                    "password": "test-should-not-exist",
+                    "role": "clerk",
+                },
+            )
+            self.assertEqual(denied_write.status_code, 401)
+            self.assertIsNone(data.get_account("should-not-exist"))
+        finally:
+            replay.close()
+
+    def test_account_session_expiry_and_write_csrf(self):
+        self.create_account()
+        self.login_account()
+        csrf = self.client.cookies.get(auth.CSRF_COOKIE_NAME)
+        create_body = {
+            "username": "clerk-one",
+            "password": "test-clerk-secret-123",
+            "role": "clerk",
+        }
+        missing_csrf = self.client.post("/api/auth/accounts", json=create_body)
+        self.assertEqual(missing_csrf.status_code, 403)
+        created = self.client.post(
+            "/api/auth/accounts", json=create_body,
+            headers={"X-CSRF-Token": csrf},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        accounts = self.client.get("/api/auth/accounts")
+        self.assertEqual(accounts.status_code, 200)
+        self.assertEqual(accounts.json()["accounts"][1]["username"], "clerk-one")
+        self.assertNotIn("password_hash", accounts.text)
+
+        expires_at = int(time.time()) + auth.SESSION_TTL_SECONDS + 1
+        with patch("auth.time.time", return_value=expires_at):
+            expired = self.client.get("/api/data")
+            expired_write = self.client.post(
+                "/api/auth/accounts",
+                headers={"X-CSRF-Token": csrf},
+                json={
+                    "username": "expired-write",
+                    "password": "test-expired-write",
+                    "role": "clerk",
+                },
+            )
+        self.assertEqual(expired.status_code, 401)
+        self.assertNotIn("docs", expired.json())
+        self.assertEqual(expired_write.status_code, 401)
+        self.assertIsNone(data.get_account("expired-write"))
+
+    def test_admin_role_gate_teacher_scope_and_csrf_protected_question(self):
+        data.save("D007", sent_to="教學組長")
+        data.save("D009", sent_to="註冊組長")
+        self.create_account()
+        self.login_account()
+        with patch.object(agent, "ask", return_value={
+            "answer": "ok", "found": False, "sources": [],
+        }) as ask:
+            admin_answer = self.client.post(
+                "/api/ask",
+                headers=self.csrf_headers(),
+                json={"person": "教學組長", "question": "該單位收到哪些公文？"},
+            )
+        self.assertEqual(admin_answer.status_code, 200, admin_answer.text)
+        ask.assert_called_once_with("教學組長", "該單位收到哪些公文？", allowed_doc_ids={"D007"})
+        invalid_admin_target = self.client.post(
+            "/api/ask",
+            headers=self.csrf_headers(),
+            json={"person": "不存在單位", "question": "任意查詢"},
+        )
+        self.assertEqual(invalid_admin_target.status_code, 403)
+        self.client.post("/api/auth/logout", headers=self.csrf_headers())
+
+        created = auth.create_account(
+            "teacher-one", "test-teacher-secret-123", "teacher",
+            "教學組長", created_by="admin",
+        )
+        self.assertEqual(created["person"], "教學組長")
+        self.login_account("teacher-one", "test-teacher-secret-123")
+        ids = {document["id"] for document in self.client.get("/api/data").json()["docs"]}
+        self.assertIn("D007", ids)
+        self.assertNotIn("D009", ids)
+        self.assertEqual(self.client.get("/api/auth/accounts").status_code, 403)
+
+        headers = self.csrf_headers()
+        with patch.object(agent, "assign") as assign:
+            denied_assignment = self.client.post(
+                "/api/docs/D007/assign", headers=headers, json={}
+            )
+        self.assertEqual(denied_assignment.status_code, 403)
+        self.assertNotIn(SAMPLE_TEXT, denied_assignment.text)
+        assign.assert_not_called()
+        denied_review = self.client.post(
+            "/api/docs/D007/review",
+            headers=headers,
+            json={"decision": "confirm", "recipient": "教學組長", "reason": "test"},
+        )
+        self.assertEqual(denied_review.status_code, 403)
+        self.assertNotIn(SAMPLE_TEXT, denied_review.text)
+        spoof = self.client.post(
+            "/api/ask",
+            headers=headers,
+            json={"person": "註冊組長", "question": "讀其他人的公文"},
+        )
+        self.assertEqual(spoof.status_code, 403)
+        with patch.object(agent, "ask", return_value={
+            "answer": "ok", "found": False, "sources": [],
+        }) as ask:
+            own = self.client.post(
+                "/api/ask",
+                headers=headers,
+                json={"person": "教學組長", "question": "我的公文呢？"},
+            )
+        self.assertEqual(own.status_code, 200, own.text)
+        ask.assert_called_once_with("教學組長", "我的公文呢？", allowed_doc_ids=None)
+
+    def test_login_rate_limit_applies_to_ip_and_account(self):
+        self.create_account()
+        for _ in range(auth.LOGIN_FAILURE_LIMIT):
+            response = self.login_account(password="wrong-password")
+            self.assertEqual(response.status_code, 401)
+        limited = self.login_account()
+        self.assertEqual(limited.status_code, 429)
+        self.assertNotIn(SAMPLE_TEXT, limited.text)
 
     def test_invalid_or_failed_provider_never_returns_document_content(self):
         record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))

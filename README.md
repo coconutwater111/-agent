@@ -36,9 +36,15 @@
 
 「掃描／整理多頁」可透過瀏覽器相機逐頁拍攝或加入 JPEG／PNG 影像，在送出前預覽、上下移動、旋轉、裁切或移除頁面，並在瀏覽器本機組成一份 PDF。相機需 HTTPS 或 localhost 並由使用者授權；不支援相機或未授權時可選影像檔。未按匯入或取消時，不會送出暫存頁面；產生的 PDF 是伺服器保存的原始上傳檔，OCR 只讀取它，不會改寫。掃描頁數最多 100 頁，生成 PDF 上限 20 MB。完整性檢查會確認檔案可讀、擷取頁面與文字達到基本門檻，不能代替公文清冊、附件或文號的人工核對。對未通過檢查的文件，具備 review 權限的人員可留下人工檢視或要求補件的理由與稽核紀錄；這不會把文件改標完整、開放初分或取代實際補件。發文機關、文號與日期尚需人工補核。
 
-**登入與授權（provider_later）：**目前沒有設定或啟用學校登入服務。所有公文 API 在沒有 server-configured `AuthenticationProvider` 時 fail-closed；不接受 query、JSON、模型輸出或模擬畫面身分來建立登入。新增 provider 必須先驗證學校 IdP，再回傳 `auth.Principal`（subject、角色、權限、所屬收件身分及文件範圍）；provider 例外、空身分及無權限都不回公文內容。測試以 server-side 測試 provider 注入 Principal，沒有測試登入路徑可供正式請求使用。學校 IdP、角色/職務對照、登出與 session 過期尚待學校確認及 Story 5 後續實作。請勿匯入密件、機敏或有收件範圍限制的公文。
+**本機帳號登入：**沒有預設帳密、公開註冊或訪客登入。先在本機終端建立第一個管理員；命令會隱藏帳號密碼輸入，只有帳號名稱由終端回顯：
 
-新匯入公文的正式確認、拒絕或改派只有在日後 provider 明確授予 review 權限後才可操作；每次操作需填理由，並將原始建議、最終收件人、操作者與時間寫入追加式覆核紀錄。目前沒有真實 provider，故所有這類請求皆拒絕。不能以畫面上的模擬人員身分代替授權。既有範例資料的送出功能在沒有 provider 時同樣關閉。
+```powershell
+.\.venv\Scripts\python manage_accounts.py bootstrap-admin
+```
+
+此 bootstrap 僅在尚無管理員時成功，密碼至少 12 個字元並以 Argon2id 雜湊保存。管理員可用 `.\.venv\Scripts\python manage_accounts.py create-account` 互動式建立文書人員或綁定收件人的 teacher 帳號；也可經已登入且具 `accounts:manage` 權限的 `/api/auth/accounts` 管理帳號。帳號資料及 server-side session 由 SQLite additive migration 新增，不會刪除或重建既有資料。登入失敗訊息一致；每個來源 IP 與帳號每 15 分鐘最多 5 次失敗。Session cookie 為 Secure、HttpOnly、SameSite=Strict，8 小時到期；登出會撤銷伺服器端 session。寫入請求需同源登入及 CSRF token。
+
+角色權限由伺服器從資料庫帳號決定：`admin` 可讀取全部公文、初分、匯入、覆核、對選定收件單位的收文提問及管理帳號；`clerk` 可讀取全部公文、初分、匯入及覆核；`teacher` 只能讀取綁定收件人已收到的公文並對自己的收文提問。teacher 的收件人身分不從請求本文決定。Agent 初分只是建議；確認、拒絕或改派仍需具 `documents:review` 權限、填寫理由，並寫入追加式覆核紀錄。本機帳號只代表此應用程式的管理員指派，不能代替學校正式身分驗證及角色對照。
 
 單位職掌目前取自 `data.PEOPLE` 靜態設定，沒有生效日期或版本管理；建議會附該設定與原文的逐字依據，但不能代表已核實的現行正式職掌。稽核表記錄收件、人工核准送 AI、初分狀態、完整性檢視及覆核操作；畫面功能不代表目前已有正式登入或角色授權。
 

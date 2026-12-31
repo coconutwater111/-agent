@@ -20,6 +20,7 @@
 
   header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:.25rem 1rem;
            padding:.9rem 1.5rem; border-bottom:1px solid var(--line); }
+  #auth-controls { display:flex; align-items:center; gap:.5rem; }
   #message { padding:.6rem 1.5rem; background:var(--soft); border-bottom:1px solid var(--line); }
   #message.error { background:#fbeceb; } #message:empty { display:none; }
   main { flex:1; min-height:0; display:grid; grid-template-columns:13rem 21rem minmax(0,1fr); }
@@ -79,7 +80,8 @@
 <body>
 <header>
   <h1>校園公文整理助手</h1>
-  <p class="muted">Agent 練習版｜公文是真的，人員是模擬的</p>
+  <p class="muted">Agent 練習版｜依本機帳號角色授權</p>
+  <div id="auth-controls" aria-live="polite"></div>
 </header>
 <p id="message" role="status"></p>
 <main>
@@ -118,6 +120,7 @@
 const CLERK = "文書組長";
 const $ = (s) => document.querySelector(s);
 let docs = [], people = [], person = CLERK, docId = null, busy = false, query = "", queueFilter = "all";
+let currentUser = null, askPerson = null;
 const answers = {};  // 每個人的問答，重新整理就清空
 
 // 一律用文字節點放內容，公文裡就算有 HTML 也不會被執行
@@ -128,10 +131,23 @@ function el(tag, props = {}, ...children) {
 }
 
 async function api(path, body) {
+  const headers = {};
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    if (path !== "/api/auth/login") {
+      const csrf = document.cookie.split("; ").find((cookie) => cookie.startsWith("local_account_csrf="));
+      if (csrf) headers["X-CSRF-Token"] = decodeURIComponent(csrf.slice("local_account_csrf=".length));
+    }
+  }
   const res = await fetch(path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    method: "POST", headers, body: JSON.stringify(body),
   }).catch(() => { throw new Error("連不到後端，請確認 app.py 有啟動"); });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && currentUser) {
+    clearAccountView();
+    drawAuthControls();
+    draw();
+  }
   if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : `發生錯誤 ${res.status}`);
   return data;
 }
@@ -139,6 +155,83 @@ async function api(path, body) {
 function say(text, error = false) {
   $("#message").textContent = text;
   $("#message").className = error ? "error" : "";
+}
+
+function clearAccountView() {
+  currentUser = null;
+  docs = [];
+  people = [];
+  person = CLERK;
+  docId = null;
+  for (const key of Object.keys(answers)) delete answers[key];
+}
+
+function drawAuthControls() {
+  const controls = $("#auth-controls");
+  if (currentUser) {
+    const roleLabel = { admin: "管理員", clerk: "文書人員", teacher: "收件人" }[currentUser.role] ?? currentUser.role;
+    return controls.replaceChildren(
+      el("span", { className: "muted", textContent: `${currentUser.username}｜${roleLabel}` }),
+      el("button", { textContent: "登出", onclick: () => logoutAccount() }),
+    );
+  }
+  const username = el("input", { name: "username", autocomplete: "username", required: true,
+    ariaLabel: "帳號", placeholder: "帳號" });
+  const password = el("input", { name: "password", type: "password", autocomplete: "current-password",
+    required: true, ariaLabel: "密碼", placeholder: "密碼" });
+  const form = el("form", { className: "row" }, username, password,
+    el("button", { className: "main", textContent: "登入" }));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const submit = form.querySelector("button");
+    const secret = password.value;
+    password.value = "";
+    submit.disabled = true;
+    try {
+      await api("/api/auth/login", { username: username.value, password: secret });
+      await initializeApp();
+    } catch (error) {
+      say(error.message, true);
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  controls.replaceChildren(form);
+}
+
+async function initializeApp() {
+  try {
+    const status = await api("/api/auth/status");
+    currentUser = status.authenticated ? status : null;
+    drawAuthControls();
+    if (currentUser) {
+      ({ docs, people } = await api("/api/data"));
+      person = currentUser.role === "teacher" ? currentUser.person : CLERK;
+      if (!people.includes(askPerson)) askPerson = people[0] ?? null;
+      say("");
+    } else {
+      docs = [];
+      people = [];
+      person = CLERK;
+      docId = null;
+      say("");
+    }
+    draw();
+  } catch (error) {
+    say(error.message, true);
+  }
+}
+
+async function logoutAccount() {
+  try {
+    await api("/api/auth/logout", {});
+    clearAccountView();
+    drawAuthControls();
+    draw();
+    say("已登出；公文資料已從畫面清除。");
+  } catch (error) {
+    say(error.message, true);
+  }
 }
 
 // 執行一件要等的事：期間按鈕停用，失敗就顯示原因
@@ -160,7 +253,9 @@ async function uploadFiles(files) {
     const body = new FormData();
     for (const file of files) body.append("files", file);
     body.append("allow_ai", String($("#allow-ai").checked));
-    const response = await fetch("/api/ingest", { method: "POST", body });
+    const csrf = document.cookie.split("; ").find((cookie) => cookie.startsWith("local_account_csrf="));
+    const headers = csrf ? { "X-CSRF-Token": decodeURIComponent(csrf.slice("local_account_csrf=".length)) } : {};
+    const response = await fetch("/api/ingest", { method: "POST", headers, body });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.detail || `匯入失敗 ${response.status}`);
     docs = result.items;
@@ -497,17 +592,25 @@ function classifyAfterClearance(d) {
 }
 
 function draw() {
-  const person_button = (name, count) =>
-    el("button", { ariaCurrent: String(name === person), onclick: () => { person = name; docId = null; say(""); draw(); } },
-      el("span", { textContent: name }), el("span", { textContent: count }));
-  $("nav").replaceChildren(person_button(CLERK, `待傳 ${waiting().length}`), el("hr"),
-    ...people.map((p) => person_button(p, received(p).length)));
+  const isStaff = currentUser && currentUser.role !== "teacher";
+  $("nav").replaceChildren(!currentUser
+    ? el("p", { className: "muted", textContent: "登入後依帳號權限檢視公文。" })
+    : isStaff
+      ? el("p", { className: "muted", textContent: `${currentUser.role === "admin" ? "管理員" : "文書人員"}｜待傳 ${waiting().length}` })
+      : el("p", { className: "muted", textContent: `${person}｜已收 ${received(person).length}` }));
+
+  if (!currentUser) {
+    $("#list").replaceChildren(el("p", { className: "muted", textContent: "請先登入以載入公文。" }));
+    drawDoc();
+    drawAsk();
+    return;
+  }
 
   const card = (d) =>
     el("button", { className: "card", ariaCurrent: String(d.id === docId), onclick: () => { docId = d.id; draw(); } },
       el("strong", { textContent: d.subject }),
       el("span", { className: "muted", textContent: `${d.issuer}｜${d.date}` }),
-      person === CLERK && el("span", { className: "muted", textContent:
+      isStaff && el("span", { className: "muted", textContent:
         d.sent_to ? `已傳給${d.sent_to}` :
           d.ingestion_status === "needs_ocr" ? "待 OCR" :
           d.ingestion_status === "incomplete" ? "資料不完整，需檢查" :
@@ -516,7 +619,7 @@ function draw() {
           d.classification_status === "error" ? "初分失敗，可重試" :
           d.recipient ? `Agent 建議：${d.recipient}` : "還沒處理" }));
 
-  if (person === CLERK) {
+  if (isStaff) {
     const matches = (d) => {
       const text = `${d.id} ${d.subject} ${d.issuer} ${d.original_filename ?? ""} ${d.date} ${d.recipient ?? ""} ${d.sent_to ?? ""}`.toLocaleLowerCase();
       const filterMatch = queueFilter === "all" ||
@@ -540,7 +643,7 @@ function draw() {
         .map(([value, label]) => el("option", { value, textContent: label })));
     queueSelect.value = queueFilter;
     $("#list").replaceChildren(
-      el("div", { id: "tools" },
+      ...(isStaff ? [el("div", { id: "tools" },
         el("button", { className: "main", textContent: `Agent 分派 ${todo.length} 份`, disabled: busy || !todo.length, onclick: () => classify(todo) }),
         el("button", { textContent: "掃描／整理多頁", disabled: busy, onclick: openScanEditor }),
         el("label", { id: "dropzone", textContent: "匯入／拖曳公文" },
@@ -548,7 +651,7 @@ function draw() {
             accept: ".pdf,.docx,.txt,.png,.jpg,.jpeg,.tif,.tiff" })),
         el("label", {}, el("input", { id: "allow-ai", type: "checkbox" }),
           el("span", { id: "allow-ai-note",
-            textContent: "我已確認本批每份文件均非密件／非限制資料，並可送一般 Agent 初分（需授權角色；未勾選則只登錄、不送模型）" }))),
+            textContent: "我已確認本批每份文件均非密件／非限制資料，並可送一般 Agent 初分（需授權角色；未勾選則只登錄、不送模型）" })))] : []),
       el("div", { id: "queue-filters" },
         el("input", { type: "search", ariaLabel: "搜尋公文", placeholder: "搜尋編號、主旨、機關、單位或日期",
           value: query, oninput: (e) => { query = e.target.value; draw(); const input = $('#list input[type=search]'); input.focus(); input.setSelectionRange(query.length, query.length); } }),
@@ -566,10 +669,12 @@ function draw() {
 }
 
 function drawDoc() {
+  const isStaff = currentUser && currentUser.role !== "teacher";
   const d = docs.find((x) => x.id === docId);
-  if (!d) return $("#doc").replaceChildren(el("p", { className: "muted", textContent: "選一份公文來看。" }));
+  if (!d) return $("#doc").replaceChildren(el("p", { className: "muted",
+    textContent: currentUser ? "選一份公文來看。" : "登入後可查看公文。" }));
   let box = null;
-  if (d.recipient || person === CLERK) {
+  if (d.recipient || isStaff) {
     const select = el("select", { id: "review-recipient", ariaLabel: "覆核後收件單位" },
       ...people.map((p) => el("option", { textContent: p })));
     select.value = d.sent_to || d.recipient || people[0];
@@ -579,7 +684,7 @@ function drawDoc() {
         ? el("dl", {}, ...[["建議收件人", d.recipient], ["主題", d.topic], ["處理動作", d.action], ["理由", d.reason]]
             .flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))
         : el("p", { className: "muted", textContent: "還沒處理。" }),
-      person === CLERK && el("div", { className: "row" },
+      isStaff && el("div", { className: "row" },
         d.ingestion_status === "ready" && !d.ai_processing_allowed
           ? el("button", { textContent: "授權後送一般 Agent 初分", disabled: busy,
               onclick: () => classifyAfterClearance(d) })
@@ -593,15 +698,15 @@ function drawDoc() {
         el("button", { textContent: "拒絕建議", disabled: busy, onclick: () => reviewDocument(d, "reject") }),
         el("button", { className: "main", textContent: "改派", disabled: busy,
           onclick: () => reviewDocument(d, "reassign") })),
-      person === CLERK && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫覆核或完整性檢視理由", disabled: busy }),
-      person === CLERK && d.ingestion_status && d.ingestion_status !== "ready" &&
+      isStaff && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫覆核或完整性檢視理由", disabled: busy }),
+      isStaff && d.ingestion_status && d.ingestion_status !== "ready" &&
         el("div", { className: "row" },
           el("button", { textContent: "記錄已人工檢視", disabled: busy,
             onclick: () => reviewIntegrity(d, "reviewed") }),
           el("button", { textContent: "記錄需補件", disabled: busy,
             onclick: () => reviewIntegrity(d, "resubmission_requested") })),
-      person === CLERK && el("p", { className: "muted",
-        textContent: "Agent 初分只是建議；覆核 API 僅接受已驗證 provider 授予的權限。尚未設定學校登入服務時，操作會被拒絕。" }),
+      isStaff && el("p", { className: "muted",
+        textContent: "Agent 初分只是建議；確認與改派會依登入帳號的角色權限檢查。" }),
       stepsLine(d.steps));
   }
   $("#doc").replaceChildren(
@@ -630,9 +735,25 @@ function stepsLine(steps) {
 }
 
 function drawAsk() {
-  $("#ask").hidden = person === CLERK || !received(person).length;
+  const isTeacher = currentUser?.role === "teacher";
+  const isAdmin = currentUser?.role === "admin";
+  const targetPerson = isTeacher ? person : askPerson;
+  const form = $("#ask form");
+  const existingSelector = form.querySelector("#ask-person");
+  if (isAdmin && people.length) {
+    const selector = el("select", { id: "ask-person", ariaLabel: "選擇收件單位",
+      onchange: (event) => { askPerson = event.target.value; drawAsk(); } },
+      ...people.map((name) => el("option", { value: name, textContent: name })));
+    selector.value = askPerson;
+    if (existingSelector) existingSelector.replaceWith(selector);
+    else form.prepend(selector);
+  } else if (existingSelector) {
+    existingSelector.remove();
+  }
+  $("#ask").hidden = !currentUser || (!isAdmin && !isTeacher) ||
+    (isTeacher && !received(person).length);
   $("#ask button").disabled = busy;
-  $("#answers").replaceChildren(...(answers[person] ?? []).flatMap(({ question, answer, sources, steps }) => [
+  $("#answers").replaceChildren(...(answers[targetPerson] ?? []).flatMap(({ question, answer, sources, steps }) => [
     el("p", { className: "q", textContent: question }),
     el("div", { className: "a" },
       el("p", { textContent: answer ?? "Agent 找資料中…" }),
@@ -648,7 +769,9 @@ function drawAsk() {
 
 $("#ask form").onsubmit = (e) => {
   e.preventDefault();
-  const input = $("#ask input"), who = person, item = { question: input.value.trim(), answer: null, sources: [], steps: [] };
+  const input = $("#ask input");
+  const who = currentUser?.role === "teacher" ? person : askPerson;
+  const item = { question: input.value.trim(), answer: null, sources: [], steps: [] };
   if (!item.question || busy) return;
   (answers[who] ??= []).push(item);
   input.value = "";
@@ -660,7 +783,7 @@ $("#ask form").onsubmit = (e) => {
 };
 
 setupScanEditor();
-api("/api/data").then((data) => { ({ docs, people } = data); draw(); }).catch((e) => say(e.message, true));
+initializeApp();
 </script>
 </body>
 </html>
