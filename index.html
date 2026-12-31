@@ -160,20 +160,29 @@ const classify = (list) => run(async () => {
 });
 
 function reviewDocument(d, decision) {
+  const reason = $("#review-reason").value.trim();
+  if (!reason) return say("請填寫覆核理由", true);
+  const recipient = decision === "confirm" ? d.recipient :
+    decision === "reassign" ? $("#review-recipient").value : null;
   return run(async () => {
-    const reason = $("#review-reason").value.trim();
-    if (!reason) throw new Error("請填寫覆核理由");
-    const recipient = decision === "confirm" ? d.recipient :
-      decision === "reassign" ? $("#review-recipient").value : null;
     update(await api(`/api/docs/${d.id}/review`, { decision, recipient, reason }));
     say(decision === "reject" ? "已拒絕初分建議" : "已記錄人工覆核");
   });
 }
 
-function classifyAfterClearance(d) {
+function reviewIntegrity(d, decision) {
+  const reason = $("#review-reason").value.trim();
+  if (!reason) return say("請填寫完整性檢視或補件理由", true);
   return run(async () => {
-    const reason = $("#review-reason").value.trim();
-    if (!reason) throw new Error("請說明為何確認此文件可送一般 Agent 處理");
+    update(await api(`/api/docs/${d.id}/integrity-review`, { decision, reason }));
+    say(decision === "reviewed" ? "已記錄人工檢視；文件仍維持原完整性狀態" : "已記錄補件需求");
+  });
+}
+
+function classifyAfterClearance(d) {
+  const reason = $("#review-reason").value.trim();
+  if (!reason) return say("請說明為何確認此文件可送一般 Agent 處理", true);
+  return run(async () => {
     update(await api(`/api/docs/${d.id}/classify`, { reason }));
     say("已完成授權後初分");
   });
@@ -205,6 +214,8 @@ function draw() {
       const filterMatch = queueFilter === "all" ||
         (queueFilter === "awaiting" && !d.sent_to) ||
         (queueFilter === "suggested" && !d.sent_to && d.recipient) ||
+        (queueFilter === "processing" && d.classification_status === "processing") ||
+        (queueFilter === "failed" && d.classification_status === "error") ||
         (queueFilter === "needs_ocr" && d.ingestion_status === "needs_ocr") ||
         (queueFilter === "incomplete" && d.ingestion_status === "incomplete") ||
         (queueFilter === "human" && (d.classification_status === "blocked" || d.classification_status === "error")) ||
@@ -217,7 +228,7 @@ function draw() {
     const sent = docs.filter((d) => d.sent_to).filter(matches);
     const queueSelect = el("select", { ariaLabel: "篩選收文狀態",
       onchange: (e) => { queueFilter = e.target.value; draw(); } },
-      ...[["all", "所有收文"], ["awaiting", "待處理"], ["suggested", "有初分建議"], ["needs_ocr", "待 OCR"], ["incomplete", "不完整"], ["human", "需人工處理"], ["sent", "已傳送"]]
+      ...[["all", "所有收文"], ["awaiting", "待處理"], ["suggested", "有初分建議"], ["processing", "Agent 處理中"], ["failed", "初分失敗"], ["needs_ocr", "待 OCR"], ["incomplete", "不完整"], ["human", "需人工處理"], ["sent", "已傳送"]]
         .map(([value, label]) => el("option", { value, textContent: label })));
     queueSelect.value = queueFilter;
     $("#list").replaceChildren(
@@ -250,7 +261,8 @@ function drawDoc() {
   if (!d) return $("#doc").replaceChildren(el("p", { className: "muted", textContent: "選一份公文來看。" }));
   let box = null;
   if (d.recipient || person === CLERK) {
-    const select = el("select", { ariaLabel: "收件人" }, ...people.map((p) => el("option", { textContent: p })));
+    const select = el("select", { id: "review-recipient", ariaLabel: "覆核後收件單位" },
+      ...people.map((p) => el("option", { textContent: p })));
     select.value = d.sent_to || d.recipient || people[0];
     box = el("div", { className: "box" },
       el("h3", { textContent: "Agent 的建議" }),
@@ -259,10 +271,12 @@ function drawDoc() {
             .flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))
         : el("p", { className: "muted", textContent: "還沒處理。" }),
       person === CLERK && el("div", { className: "row" },
-        d.ingestion_status && !d.ai_processing_allowed
+        d.ingestion_status === "ready" && !d.ai_processing_allowed
           ? el("button", { textContent: "授權後送一般 Agent 初分", disabled: busy,
               onclick: () => classifyAfterClearance(d) })
-          : el("button", { textContent: d.recipient ? "重新判斷" : "Agent 分派", disabled: busy,
+          : d.ingestion_status !== "ready" && d.ingestion_status
+            ? el("span", { className: "muted", textContent: "需先完成 OCR／完整性處理，不能送 Agent" })
+            : el("button", { textContent: d.recipient ? "重新判斷" : "Agent 分派", disabled: busy,
               onclick: () => classify([d]) }),
         select,
         el("button", { textContent: "採納建議", disabled: busy || !d.recipient,
@@ -270,7 +284,13 @@ function drawDoc() {
         el("button", { textContent: "拒絕建議", disabled: busy, onclick: () => reviewDocument(d, "reject") }),
         el("button", { className: "main", textContent: "改派", disabled: busy,
           onclick: () => reviewDocument(d, "reassign") })),
-      person === CLERK && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫確認、拒絕或改派理由", disabled: busy }),
+      person === CLERK && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫覆核或完整性檢視理由", disabled: busy }),
+      person === CLERK && d.ingestion_status && d.ingestion_status !== "ready" &&
+        el("div", { className: "row" },
+          el("button", { textContent: "記錄已人工檢視", disabled: busy,
+            onclick: () => reviewIntegrity(d, "reviewed") }),
+          el("button", { textContent: "記錄需補件", disabled: busy,
+            onclick: () => reviewIntegrity(d, "resubmission_requested") })),
       person === CLERK && el("p", { className: "muted",
         textContent: "Agent 初分只是建議；覆核 API 僅接受已驗證 provider 授予的權限。尚未設定學校登入服務時，操作會被拒絕。" }),
       stepsLine(d.steps));
@@ -280,7 +300,7 @@ function drawDoc() {
     el("p", { className: "muted" }, `${d.issuer}　${d.doc_no}　${d.date}　`,
       el("a", { href: d.url, target: "_blank", rel: "noreferrer", textContent: d.original_filename ? "下載原始檔" : "開啟原始 PDF" })),
     d.ingestion_status && el("p", { className: "muted" },
-      `收文狀態：${d.ingestion_status}；初分狀態：${d.classification_status}；覆核狀態：${d.review_status}；${d.status_detail || d.classification_detail || ""}`),
+      `收文狀態：${d.ingestion_status}；初分狀態：${d.classification_status}；初分覆核：${d.review_status}；完整性人工檢視：${d.integrity_review_status}；${d.status_detail || d.classification_detail || ""}`),
     ...(box ? [box] : []),
     d.evidence && el("p", {}, el("strong", { textContent: "原文依據：" }), d.evidence),
     d.responsibility_basis && el("p", {}, el("strong", { textContent: "職掌依據：" }), d.responsibility_basis),

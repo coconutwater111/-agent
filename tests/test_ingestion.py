@@ -129,7 +129,8 @@ class IngestionTests(unittest.TestCase):
             "select doc_id, recipient, reason from results where doc_id = 'D007'"
         ).fetchone()
         legacy_ingested = connection.execute(
-            """select doc_id, text, source, ai_processing_allowed, review_status
+            """select doc_id, text, source, ai_processing_allowed, review_status,
+                      integrity_review_status
                from ingested_documents where doc_id = 'INlegacy'"""
         ).fetchone()
         result_columns = {row["name"] for row in connection.execute("pragma table_info(results)")}
@@ -141,10 +142,12 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(tuple(preserved), ("D007", "教學組長", "既有理由"))
         self.assertEqual(
             tuple(legacy_ingested),
-            ("INlegacy", "舊內容", "legacy-import", 0, "pending"),
+            ("INlegacy", "舊內容", "legacy-import", 0, "pending", "not_required"),
         )
         self.assertTrue({"evidence", "responsibility_basis", "uncertainty"} <= result_columns)
-        self.assertTrue({"ingested_documents", "audit_events"} <= tables)
+        self.assertTrue(
+            {"ingested_documents", "audit_events", "integrity_review_events"} <= tables
+        )
 
     def test_import_is_deduplicated_and_keeps_original_after_classification(self):
         self.authorize("documents:read_all", "documents:ingest", "documents:classify")
@@ -423,6 +426,75 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(imported["classification_status"], "blocked")
         self.assertEqual(mocked.call_count, 0)
         self.assertEqual(data.original_path(imported["id"]).read_bytes(), payload)
+
+    def test_incomplete_documents_have_audited_human_review_without_becoming_ready(self):
+        self.authorize("documents:read_all", "documents:ingest")
+        payload = SAMPLE_TEXT[:10].encode("utf-8")
+        imported = self.client.post(
+            "/api/ingest",
+            files=[("files", ("short.txt", payload, "text/plain"))],
+        )
+        self.assertEqual(imported.status_code, 200, imported.text)
+        doc_id = imported.json()["documents"][0]["id"]
+
+        with patch.object(agent, "assign") as mocked:
+            denied = self.client.post(
+                f"/api/docs/{doc_id}/integrity-review",
+                json={"decision": "reviewed", "reason": "檢視頁面"},
+            )
+        self.assertEqual(denied.status_code, 403)
+        mocked.assert_not_called()
+
+        self.authorize("documents:read_all", "documents:review")
+        first = self.client.post(
+            f"/api/docs/{doc_id}/integrity-review",
+            json={"decision": "reviewed", "reason": "已檢視原檔，仍需補齊內容"},
+        )
+        second = self.client.post(
+            f"/api/docs/{doc_id}/integrity-review",
+            json={"decision": "resubmission_requested", "reason": "請補上缺漏頁面"},
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(second.json()["ingestion_status"], "incomplete")
+        self.assertEqual(second.json()["classification_status"], "blocked")
+        self.assertEqual(second.json()["integrity_review_status"], "resubmission_requested")
+        self.assertFalse(data.get_ingested_document(doc_id)["ai_processing_allowed"])
+        self.assertEqual(data.original_path(doc_id).read_bytes(), payload)
+
+        connection = data._connect()
+        events = connection.execute(
+            """select decision, actor, reason from integrity_review_events
+               where doc_id = ? order by review_id""", (doc_id,)
+        ).fetchall()
+        connection.close()
+        self.assertEqual(
+            [tuple(row) for row in events],
+            [
+                ("reviewed", "test-subject", "已檢視原檔，仍需補齊內容"),
+                ("resubmission_requested", "test-subject", "請補上缺漏頁面"),
+            ],
+        )
+
+    def test_integrity_review_cannot_change_ready_document_or_accept_unknown_decisions(self):
+        record, _ = ingestion.ingest("ready.txt", SAMPLE_TEXT.encode("utf-8"))
+        self.authorize("documents:read_all", "documents:review")
+        for decision in ("reviewed", "accepted", "resubmission_requested"):
+            response = self.client.post(
+                f"/api/docs/{record['doc_id']}/integrity-review",
+                json={"decision": decision, "reason": "檢查狀態"},
+            )
+            self.assertEqual(response.status_code, 400)
+        stored = data.get_ingested_document(record["doc_id"])
+        self.assertEqual(stored["ingestion_status"], "ready")
+        self.assertEqual(stored["integrity_review_status"], "not_required")
+        connection = data._connect()
+        count = connection.execute(
+            "select count(*) from integrity_review_events where doc_id = ?",
+            (record["doc_id"],),
+        ).fetchone()[0]
+        connection.close()
+        self.assertEqual(count, 0)
 
     def test_multi_page_tiff_tracks_every_scan_page_without_ocr(self):
         from PIL import Image

@@ -36,6 +36,11 @@ class AIProcessingClearance(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
 
 
+class IntegrityReview(BaseModel):
+    decision: str
+    reason: str = Field(min_length=1, max_length=2000)
+
+
 class Question(BaseModel):
     person: str
     question: str
@@ -225,6 +230,24 @@ def review(doc_id: str, body: Review, request: Request):
             doc_id,
             decision=body.decision,
             recipient=body.recipient,
+            actor=principal.subject,
+            reason=body.reason,
+        )
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    return find(doc_id)
+
+
+@app.post("/api/docs/{doc_id}/integrity-review")
+def integrity_review(doc_id: str, body: IntegrityReview, request: Request):
+    principal = auth.require_permission(request, "documents:review")
+    _, accessible = auth.require_document_read(request, doc_id)
+    if accessible["id"] != doc_id:
+        raise HTTPException(404, "找不到可存取的公文")
+    try:
+        data.record_integrity_review(
+            doc_id,
+            decision=body.decision,
             actor=principal.subject,
             reason=body.reason,
         )

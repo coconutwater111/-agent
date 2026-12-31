@@ -67,6 +67,7 @@ def _ensure_schema():
                 classification_detail text not null default '',
                 ai_processing_allowed integer not null default 0,
                 review_status text not null default 'pending',
+                integrity_review_status text not null default 'pending',
                 created_at text not null
             )""")
             ingested_columns = {
@@ -84,6 +85,14 @@ def _ensure_schema():
                 conn.execute(
                     "alter table ingested_documents add column ai_processing_allowed integer not null default 0"
                 )
+            if "integrity_review_status" not in ingested_columns:
+                conn.execute(
+                    "alter table ingested_documents add column integrity_review_status text not null default 'pending'"
+                )
+            conn.execute(
+                """update ingested_documents set integrity_review_status = 'not_required'
+                   where ingestion_status = 'ready' and integrity_review_status = 'pending'"""
+            )
             conn.execute("""create table if not exists audit_events (
                 event_id integer primary key,
                 doc_id text not null,
@@ -104,6 +113,17 @@ def _ensure_schema():
                 created_at text not null
             )""")
             conn.execute("create index if not exists review_events_doc_id on review_events(doc_id, review_id)")
+            conn.execute("""create table if not exists integrity_review_events (
+                review_id integer primary key,
+                doc_id text not null,
+                decision text not null,
+                actor text not null,
+                reason text not null,
+                created_at text not null
+            )""")
+            conn.execute(
+                "create index if not exists integrity_review_events_doc_id on integrity_review_events(doc_id, review_id)"
+            )
             conn.execute("""create table if not exists classification_runs (
                 run_id integer primary key,
                 doc_id text not null,
@@ -180,15 +200,17 @@ def register_ingested_document(document: dict) -> tuple[dict, bool]:
                     doc_id, sha256, original_filename, stored_path, file_type, subject, issuer,
                     doc_no, date, source, page_count, page_texts, text, ingestion_status,
                     status_detail, classification_status, classification_detail, ai_processing_allowed,
-                    review_status, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, 'pending', ?)""",
+                    review_status, integrity_review_status, created_at
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, 'pending', ?, ?)""",
                 (
                     document["doc_id"], document["sha256"], document["original_filename"],
                     document["stored_path"], document["file_type"], document["subject"],
                     document["issuer"], document["doc_no"], document["date"], document["source"],
                     document["page_count"], json.dumps(document["page_texts"], ensure_ascii=False),
                     document["text"], document["ingestion_status"], document["status_detail"],
-                    int(document["ai_processing_allowed"]), now,
+                    int(document["ai_processing_allowed"]),
+                    "not_required" if document["ingestion_status"] == "ready" else "pending",
+                    now,
                 ),
             )
             conn.execute(
@@ -368,6 +390,43 @@ def record_review(doc_id: str, *, decision: str, recipient: str | None, actor: s
                 (doc_id, f"review_{decision}", actor,
                  json.dumps({"from": original_suggestion, "to": sent_to, "reason": reason.strip()},
                             ensure_ascii=False), now),
+            )
+    finally:
+        conn.close()
+
+
+def record_integrity_review(doc_id: str, *, decision: str, actor: str, reason: str):
+    decisions = {"reviewed", "resubmission_requested"}
+    if decision not in decisions:
+        raise ValueError(f"Unknown integrity review decision: {decision}")
+    if not reason.strip():
+        raise ValueError("integrity review reason is required")
+
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        with conn:
+            document = conn.execute(
+                "select ingestion_status from ingested_documents where doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+            if not document:
+                raise ValueError("收文不存在")
+            if document["ingestion_status"] == "ready":
+                raise ValueError("完整性檢查已通過，不需要此人工處理")
+            conn.execute(
+                "update ingested_documents set integrity_review_status = ? where doc_id = ?",
+                (decision, doc_id),
+            )
+            conn.execute(
+                """insert into integrity_review_events (doc_id, decision, actor, reason, created_at)
+                   values (?, ?, ?, ?, ?)""",
+                (doc_id, decision, actor, reason.strip(), now),
+            )
+            conn.execute(
+                """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                   values (?, ?, ?, ?, ?)""",
+                (doc_id, f"integrity_{decision}", actor, reason.strip(), now),
             )
     finally:
         conn.close()
