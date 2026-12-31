@@ -101,7 +101,7 @@
 <div id="scan-dialog" class="scan-dialog" hidden role="dialog" aria-modal="true" aria-labelledby="scan-title">
   <section class="scan-sheet">
     <h2 id="scan-title">掃描與整理多頁文件</h2>
-    <p class="muted">可用相機拍攝或加入本機 JPEG／PNG 影像；相機需 HTTPS 或 localhost，並由瀏覽器詢問相機權限。頁面只在按「產生 PDF 並匯入」後送到本機伺服器；取消會捨棄暫存頁面。</p>
+    <p class="muted">可用相機拍攝或加入本機 JPEG／PNG 影像；相機需 HTTPS 或 localhost，並由瀏覽器詢問相機權限。最多 100 頁、每頁 40 百萬像素、整批 100 百萬像素、每張 20 MB、輸出 PDF 20 MB。頁面只在按「產生 PDF 並匯入」後送到本機伺服器；取消會捨棄暫存頁面。</p>
     <div class="scan-camera">
       <video id="scan-video" playsinline muted hidden></video>
       <div class="row">
@@ -307,6 +307,8 @@ async function uploadFiles(files) {
 
 const MAX_SCAN_PAGES = 100;
 const MAX_SCAN_PDF_BYTES = 20 * 1024 * 1024;
+const MAX_SCAN_PAGE_PIXELS = 40_000_000;
+const MAX_SCAN_TOTAL_PIXELS = 100_000_000;
 let scanPages = [], scanStream = null, scanGeneration = 0, scanWorking = false, scanUploading = false;
 
 function closeScanEditor() {
@@ -359,6 +361,10 @@ function renderScanPages() {
   const list = $("#scan-pages");
   list.replaceChildren(...scanPages.map((page, index) => {
     const image = el("img", { src: page.previewUrl, alt: `第 ${index + 1} 頁預覽` });
+    image.onerror = () => image.replaceWith(el("p", {
+      className: "muted",
+      textContent: `第 ${index + 1} 頁無法預覽；請移除後改用有效的 JPEG 或 PNG。`,
+    }));
     const applyPreview = () => {
       image.style.transform = `rotate(${page.rotation}deg)`;
       image.style.clipPath = `inset(${page.crop.top}% ${page.crop.right}% ${page.crop.bottom}% ${page.crop.left}%)`;
@@ -388,6 +394,12 @@ function renderScanPages() {
           onclick: () => { page.rotation = (page.rotation + 270) % 360; applyPreview(); } }),
         el("button", { type: "button", textContent: "順時針旋轉", disabled: scanWorking,
           onclick: () => { page.rotation = (page.rotation + 90) % 360; applyPreview(); } }),
+        el("button", { type: "button", textContent: "還原本頁", disabled: scanWorking,
+          onclick: () => {
+            page.rotation = 0;
+            page.crop = { left: 0, right: 0, top: 0, bottom: 0 };
+            renderScanPages();
+          } }),
         el("button", { type: "button", textContent: "移除", disabled: scanWorking,
           onclick: () => { URL.revokeObjectURL(page.previewUrl); scanPages.splice(index, 1); renderScanPages(); } })),
       cropControls);
@@ -396,7 +408,46 @@ function renderScanPages() {
   updateScanPageCount();
 }
 
-function addScanImages(files) {
+async function scanImageDimensions(file) {
+  const headerSize = file.type.toLowerCase() === "image/png" ? 24 : file.size;
+  const header = new Uint8Array(await file.slice(0, headerSize).arrayBuffer());
+  if (file.type.toLowerCase() === "image/png") {
+    const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if (header.length < 24 || !signature.every((byte, index) => header[index] === byte)) {
+      throw new Error("PNG 標頭無效。");
+    }
+    const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
+    return { width: view.getUint32(16), height: view.getUint32(20) };
+  }
+  if (file.type.toLowerCase() !== "image/jpeg" || header[0] !== 0xff || header[1] !== 0xd8) {
+    throw new Error("只支援有效的 JPEG 或 PNG 影像。");
+  }
+
+  const frameMarkers = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
+  let offset = 2;
+  while (offset + 3 < header.length) {
+    if (header[offset] !== 0xff) { offset++; continue; }
+    while (header[offset] === 0xff) offset++;
+    const marker = header[offset++];
+    if (marker === 0xda || marker === 0xd9) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 1 >= header.length) break;
+    const length = (header[offset] << 8) | header[offset + 1];
+    if (length < 2 || offset + length > header.length) break;
+    if (frameMarkers.has(marker)) {
+      if (length < 7) break;
+      return {
+        height: (header[offset + 3] << 8) | header[offset + 4],
+        width: (header[offset + 5] << 8) | header[offset + 6],
+      };
+    }
+    offset += length;
+  }
+  throw new Error("無法讀取 JPEG 尺寸或影像標頭不完整。");
+}
+
+async function addScanImages(files) {
+  const generation = scanGeneration;
   const acceptedTypes = new Set(["image/jpeg", "image/png"]);
   const candidates = [...files].filter((file) => acceptedTypes.has(file.type.toLowerCase()));
   if (candidates.length !== files.length) say("掃描編輯器只支援 JPEG 或 PNG 影像頁面。", true);
@@ -404,12 +455,29 @@ function addScanImages(files) {
     say(`掃描頁數最多 ${MAX_SCAN_PAGES} 頁。`, true);
     return;
   }
+  let totalPixels = scanPages.reduce((total, page) => total + page.sourcePixels, 0);
   for (const file of candidates) {
     if (!file.size) { say(`${file.name} 是空檔，已略過。`, true); continue; }
     if (file.size > MAX_SCAN_PDF_BYTES) { say(`${file.name} 超過 20 MB，已略過。`, true); continue; }
-    scanPages.push({ blob: file, filename: file.name, previewUrl: URL.createObjectURL(file),
-      rotation: 0, crop: { left: 0, right: 0, top: 0, bottom: 0 } });
+    try {
+      const { width, height } = await scanImageDimensions(file);
+      if (generation !== scanGeneration) return;
+      const sourcePixels = width * height;
+      if (!width || !height || sourcePixels > MAX_SCAN_PAGE_PIXELS) {
+        throw new Error(`超過每頁 ${MAX_SCAN_PAGE_PIXELS.toLocaleString()} 像素上限。`);
+      }
+      if (totalPixels + sourcePixels > MAX_SCAN_TOTAL_PIXELS) {
+        throw new Error(`超過整批 ${MAX_SCAN_TOTAL_PIXELS.toLocaleString()} 像素上限。`);
+      }
+      totalPixels += sourcePixels;
+      scanPages.push({ blob: file, filename: file.name, sourcePixels, previewUrl: URL.createObjectURL(file),
+        rotation: 0, crop: { left: 0, right: 0, top: 0, bottom: 0 } });
+    } catch (error) {
+      if (generation !== scanGeneration) return;
+      say(`${file.name}：${error.message}`, true);
+    }
   }
+  if (generation !== scanGeneration) return;
   renderScanPages();
 }
 
@@ -424,7 +492,7 @@ async function captureScanPage() {
   canvas.getContext("2d").drawImage(video, 0, 0);
   const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .9));
   if (!blob) return say("無法擷取相機影像。", true);
-  addScanImages([new File([blob], `scan-page-${scanPages.length + 1}.jpg`, { type: "image/jpeg" })]);
+  await addScanImages([new File([blob], `scan-page-${scanPages.length + 1}.jpg`, { type: "image/jpeg" })]);
 }
 
 async function startScanCamera() {
@@ -458,30 +526,42 @@ async function startScanCamera() {
 
 async function renderScanCanvas(page) {
   let bitmap;
+  const pageNumber = scanPages.indexOf(page) + 1;
   try { bitmap = await createImageBitmap(page.blob); }
-  catch { throw new Error(`無法讀取第 ${scanPages.indexOf(page) + 1} 頁影像；請確認是有效的 JPEG 或 PNG。`); }
-  const sourceX = Math.floor(bitmap.width * page.crop.left / 100);
-  const sourceY = Math.floor(bitmap.height * page.crop.top / 100);
-  const sourceWidth = Math.max(1, bitmap.width - sourceX - Math.floor(bitmap.width * page.crop.right / 100));
-  const sourceHeight = Math.max(1, bitmap.height - sourceY - Math.floor(bitmap.height * page.crop.bottom / 100));
-  const scale = Math.min(1, 2400 / Math.max(sourceWidth, sourceHeight));
-  const drawWidth = Math.max(1, Math.round(sourceWidth * scale));
-  const drawHeight = Math.max(1, Math.round(sourceHeight * scale));
-  const sideways = page.rotation % 180 !== 0;
-  const canvas = document.createElement("canvas");
-  canvas.width = sideways ? drawHeight : drawWidth;
-  canvas.height = sideways ? drawWidth : drawHeight;
-  const context = canvas.getContext("2d");
-  context.fillStyle = "#fff";
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  context.translate(canvas.width / 2, canvas.height / 2);
-  context.rotate(page.rotation * Math.PI / 180);
-  context.drawImage(bitmap, sourceX, sourceY, sourceWidth, sourceHeight,
-    -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
-  bitmap.close();
-  const jpeg = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .88));
-  if (!jpeg) throw new Error(`無法產生第 ${scanPages.indexOf(page) + 1} 頁影像`);
-  return { width: canvas.width, height: canvas.height, bytes: new Uint8Array(await jpeg.arrayBuffer()) };
+  catch { throw new Error(`無法讀取第 ${pageNumber} 頁影像；請確認是有效的 JPEG 或 PNG。`); }
+  try {
+    const sourcePixels = bitmap.width * bitmap.height;
+    if (!bitmap.width || !bitmap.height || sourcePixels > MAX_SCAN_PAGE_PIXELS) {
+      throw new Error(`第 ${pageNumber} 頁超過 ${MAX_SCAN_PAGE_PIXELS.toLocaleString()} 像素上限。`);
+    }
+    const sourceX = Math.floor(bitmap.width * page.crop.left / 100);
+    const sourceY = Math.floor(bitmap.height * page.crop.top / 100);
+    const sourceWidth = Math.max(1, bitmap.width - sourceX - Math.floor(bitmap.width * page.crop.right / 100));
+    const sourceHeight = Math.max(1, bitmap.height - sourceY - Math.floor(bitmap.height * page.crop.bottom / 100));
+    const scale = Math.min(1, 2400 / Math.max(sourceWidth, sourceHeight));
+    const drawWidth = Math.max(1, Math.round(sourceWidth * scale));
+    const drawHeight = Math.max(1, Math.round(sourceHeight * scale));
+    const sideways = page.rotation % 180 !== 0;
+    const canvas = document.createElement("canvas");
+    canvas.width = sideways ? drawHeight : drawWidth;
+    canvas.height = sideways ? drawWidth : drawHeight;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error(`無法建立第 ${pageNumber} 頁的影像畫布。`);
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.translate(canvas.width / 2, canvas.height / 2);
+    context.rotate(page.rotation * Math.PI / 180);
+    context.drawImage(bitmap, sourceX, sourceY, sourceWidth, sourceHeight,
+      -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
+    const jpeg = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .88));
+    if (!jpeg) throw new Error(`無法產生第 ${pageNumber} 頁影像。`);
+    return {
+      width: canvas.width, height: canvas.height,
+      sourcePixels, bytes: new Uint8Array(await jpeg.arrayBuffer()),
+    };
+  } finally {
+    bitmap.close();
+  }
 }
 
 function createImagePdf(pages) {
@@ -525,13 +605,17 @@ async function submitScanPages() {
   renderScanPages();
   try {
     const renderedPages = [];
-    let imageBytes = 0;
+    let imageBytes = 0, sourcePixels = 0;
     for (const [index, page] of pages.entries()) {
       if (generation !== scanGeneration) return;
       say(`整理掃描頁面 ${index + 1}/${pages.length}…`);
       const rendered = await renderScanCanvas(page);
       if (generation !== scanGeneration) return;
       imageBytes += rendered.bytes.length;
+      sourcePixels += rendered.sourcePixels;
+      if (sourcePixels > MAX_SCAN_TOTAL_PIXELS) {
+        throw new Error(`掃描頁面總像素超過 ${MAX_SCAN_TOTAL_PIXELS.toLocaleString()} 上限，請減少頁數或影像尺寸。`);
+      }
       if (imageBytes > MAX_SCAN_PDF_BYTES) throw new Error("掃描影像總量超過 20 MB，請減少頁數或改用較小影像。");
       renderedPages.push(rendered);
     }
@@ -574,10 +658,10 @@ function setupDropzone() {
 function setupScanEditor() {
   $("#scan-start-camera").onclick = () => startScanCamera();
   $("#scan-capture").onclick = () => captureScanPage().catch((error) => say(error.message, true));
-  $("#scan-file-input").onchange = (event) => {
+  $("#scan-file-input").onchange = async (event) => {
     const files = [...event.target.files];
     event.target.value = "";
-    addScanImages(files);
+    await addScanImages(files);
   };
   $("#scan-cancel").onclick = closeScanEditor;
   $("#scan-submit").onclick = () => submitScanPages();
