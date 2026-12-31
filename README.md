@@ -18,7 +18,7 @@
    start.bat
    ```
 
-`MODEL_URL` 必須指向模型電腦的位址，不能填 `localhost`；`localhost` 代表目前這台電腦。程式預設使用 `http://localhost:8080/v1`，同一台電腦同時跑模型和網頁時不用設定。`MODEL_NAME` 預設為 `gemma-4-12b-it`，也可用環境變數覆寫。
+`MODEL_URL` 必須指向模型電腦的位址，不能填 `localhost`；`localhost` 代表目前這台電腦。程式預設使用 `http://localhost:8080/v1`，同一台電腦同時跑模型和網頁時不用設定。`MODEL_NAME` 預設為 `ggml-org/gemma-4-12B-it-GGUF:Q4_0`（與 `start_gemma.bat` 啟動的模型 ID 相同），也可用環境變數覆寫。
 
 ### 模型跑在本機
 
