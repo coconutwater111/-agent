@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 import agent
 import app
+import auth
 import data
 import ingestion
 
@@ -53,21 +54,45 @@ def make_pdf(page_texts):
     return bytes(pdf)
 
 
+class _TestProvider:
+    def __init__(self, value=None, error=None):
+        self.value = value
+        self.error = error
+
+    def authenticate(self, request):
+        if self.error:
+            raise self.error
+        return self.value
+
+
 class IngestionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
         self.previous_db = data.DB
         self.previous_upload_dir = data.UPLOAD_DIR
+        self.previous_auth_provider = app.app.state.auth_provider
         data.DB = root / "test.db"
         data.UPLOAD_DIR = root / "uploads"
         self.client = TestClient(app.app)
 
     def tearDown(self):
         self.client.close()
+        app.app.state.auth_provider = self.previous_auth_provider
         data.DB = self.previous_db
         data.UPLOAD_DIR = self.previous_upload_dir
         self.temporary.cleanup()
+
+    def authorize(self, *permissions, person=None, document_ids=frozenset({"*"})):
+        principal = auth.Principal(
+            subject="test-subject",
+            roles=frozenset({"test"}),
+            permissions=frozenset(permissions),
+            person=person,
+            document_ids=frozenset(document_ids),
+        )
+        app.app.state.auth_provider = _TestProvider(principal)
+        return principal
 
     def test_additive_migration_preserves_existing_suggestion(self):
         data.DB.parent.mkdir(parents=True, exist_ok=True)
@@ -97,6 +122,7 @@ class IngestionTests(unittest.TestCase):
         self.assertTrue({"ingested_documents", "audit_events"} <= tables)
 
     def test_import_is_deduplicated_and_keeps_original_after_classification(self):
+        self.authorize("documents:read_all", "documents:ingest", "documents:classify")
         assignments = []
 
         def fake_assign(doc_id):
@@ -115,10 +141,12 @@ class IngestionTests(unittest.TestCase):
         payload = SAMPLE_TEXT.encode("utf-8")
         with patch.object(agent, "assign", side_effect=fake_assign) as mocked:
             first = self.client.post(
-                "/api/ingest", files=[("files", ("通知.txt", payload, "text/plain"))]
+                "/api/ingest", data={"allow_ai": "true"},
+                files=[("files", ("通知.txt", payload, "text/plain"))]
             )
             duplicate = self.client.post(
-                "/api/ingest", files=[("files", ("副本.txt", payload, "text/plain"))]
+                "/api/ingest", data={"allow_ai": "true"},
+                files=[("files", ("副本.txt", payload, "text/plain"))]
             )
 
         self.assertEqual(first.status_code, 200, first.text)
@@ -134,6 +162,8 @@ class IngestionTests(unittest.TestCase):
         source = data.original_path(imported["id"])
         self.assertEqual(source.read_bytes(), payload)
         self.assertEqual(record["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(record["source"], "browser_upload")
+        self.assertTrue(record["created_at"])
         self.assertEqual(len([d for d in data.all_docs() if d["id"] == imported["id"]]), 1)
         connection = data._connect()
         events = connection.execute(
@@ -141,9 +171,11 @@ class IngestionTests(unittest.TestCase):
         ).fetchall()
         connection.close()
         self.assertEqual([row["event_type"] for row in events],
-                         ["received", "classification_processing", "classification_classified"])
+                         ["received", "ai_processing_cleared",
+                          "classification_processing", "classification_classified"])
 
     def test_batch_import_accepts_multiple_files_and_reports_unsupported_file(self):
+        self.authorize("documents:read_all", "documents:ingest", "documents:classify")
         fake_result = {
             "recipient": "教學組長",
             "topic": "課程教學",
@@ -157,6 +189,7 @@ class IngestionTests(unittest.TestCase):
         with patch.object(agent, "assign", return_value=fake_result):
             response = self.client.post(
                 "/api/ingest",
+                data={"allow_ai": "true"},
                 files=[
                     ("files", ("one.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain")),
                     ("files", ("two.txt", (SAMPLE_TEXT + "補充事項。").encode("utf-8"), "text/plain")),
@@ -171,13 +204,16 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(len([d for d in response.json()["items"] if d.get("original_filename")]), 2)
 
     def test_failed_classification_preserves_document_and_does_not_retry_duplicate(self):
+        self.authorize("documents:read_all", "documents:ingest", "documents:classify")
         payload = SAMPLE_TEXT.encode("utf-8")
         with patch.object(agent, "assign", side_effect=agent.AgentError("model unavailable")) as mocked:
             first = self.client.post(
-                "/api/ingest", files=[("files", ("notice.txt", payload, "text/plain"))]
+                "/api/ingest", data={"allow_ai": "true"},
+                files=[("files", ("notice.txt", payload, "text/plain"))]
             )
             duplicate = self.client.post(
-                "/api/ingest", files=[("files", ("notice-copy.txt", payload, "text/plain"))]
+                "/api/ingest", data={"allow_ai": "true"},
+                files=[("files", ("notice-copy.txt", payload, "text/plain"))]
             )
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(first.json()["documents"][0]["classification_status"], "error")
@@ -187,8 +223,61 @@ class IngestionTests(unittest.TestCase):
             data.original_path(first.json()["documents"][0]["id"]).read_bytes(), payload
         )
 
+    def test_ai_processing_requires_explicit_human_clearance_and_permission(self):
+        self.authorize("documents:read_all", "documents:ingest")
+        payload = SAMPLE_TEXT.encode("utf-8")
+        with patch.object(agent, "assign") as mocked:
+            response = self.client.post(
+                "/api/ingest",
+                files=[("files", ("unreviewed.txt", payload, "text/plain"))],
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        document = response.json()["documents"][0]
+        self.assertEqual(document["classification_status"], "blocked")
+        mocked.assert_not_called()
+
+        with patch.object(agent, "assign") as mocked:
+            unauthorized = self.client.post(
+                f"/api/docs/{document['id']}/classify",
+                json={"reason": "文件非密件，允許一般 Agent 處理"},
+            )
+        self.assertEqual(unauthorized.status_code, 403)
+        mocked.assert_not_called()
+
+        result = {
+            "recipient": "教學組長",
+            "topic": "課程教學",
+            "action": "要辦理",
+            "reason": "文件事項",
+            "evidence": SAMPLE_TEXT[:20],
+            "responsibility_basis": "課業輔導",
+            "uncertainty": "需覆核",
+            "steps": [],
+        }
+        self.authorize("documents:read_all", "documents:classify", "documents:ingest")
+        with patch.object(agent, "assign", return_value=result) as mocked:
+            classified = self.client.post(
+                f"/api/docs/{document['id']}/classify",
+                json={"reason": "已核實非密件，允許一般 Agent 處理"},
+            )
+        self.assertEqual(classified.status_code, 200, classified.text)
+        mocked.assert_called_once_with(document["id"])
+        stored = data.get_ingested_document(document["id"])
+        self.assertTrue(stored["ai_processing_allowed"])
+        self.assertEqual(stored["classification_status"], "classified")
+        connection = data._connect()
+        clearance = connection.execute(
+            """select actor, details from audit_events where doc_id = ?
+               and event_type = 'ai_processing_cleared'""", (document["id"],)
+        ).fetchone()
+        connection.close()
+        self.assertEqual(clearance["actor"], "test-subject")
+        self.assertEqual(clearance["details"], "已核實非密件，允許一般 Agent 處理")
+
     def test_classification_claim_is_idempotent_and_interrupted_work_is_retryable(self):
-        record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))
+        record, _ = ingestion.ingest(
+            "notice.txt", SAMPLE_TEXT.encode("utf-8"), ai_processing_allowed=True
+        )
         self.assertTrue(data.claim_ingested_classification(record["doc_id"]))
         self.assertFalse(data.claim_ingested_classification(record["doc_id"]))
         data.recover_abandoned_classifications()
@@ -197,7 +286,31 @@ class IngestionTests(unittest.TestCase):
         )
         self.assertTrue(data.claim_ingested_classification(record["doc_id"]))
 
+    def test_ingestion_requires_read_all_and_respects_document_scope_in_response(self):
+        app.app.state.auth_provider = _TestProvider(auth.Principal(
+            subject="ingest-only", permissions=frozenset({"documents:ingest"})
+        ))
+        denied = self.client.post(
+            "/api/ingest",
+            files=[("files", ("private.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertFalse(any(document.get("original_filename") for document in data.all_docs()))
+
+        self.authorize(
+            "documents:read_all", "documents:ingest",
+            document_ids=frozenset({"D007"}),
+        )
+        response = self.client.post(
+            "/api/ingest",
+            files=[("files", ("scoped.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([document["id"] for document in response.json()["items"]], ["D007"])
+        self.assertNotIn(SAMPLE_TEXT, response.text)
+
     def test_scan_waits_for_ocr_and_is_not_classified(self):
+        self.authorize("documents:read_all", "documents:ingest")
         from PIL import Image
         import io
 
@@ -235,6 +348,45 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(record["page_count"], 2)
         self.assertEqual(data.get_ingested_document(record["doc_id"])["page_texts"], ["", ""])
         self.assertEqual(data.original_path(record["doc_id"]).read_bytes(), payload)
+
+    def test_multi_page_pdf_routes_ocr_text_to_the_matching_page(self):
+        payload = make_pdf(["x", "y"])
+        recognized = [
+            "OCR text for the first page with enough content to pass integrity validation.",
+            "OCR text for the second page with enough content to pass integrity validation.",
+        ]
+        with patch.object(ingestion, "_ocr_available", return_value=True), \
+                patch.object(ingestion, "_ocr_image", side_effect=recognized) as ocr:
+            record, created = ingestion.ingest("scanned.pdf", payload)
+
+        self.assertTrue(created)
+        self.assertEqual(record["ingestion_status"], "ready")
+        pages = data.get_ingested_document(record["doc_id"])["page_texts"]
+        self.assertEqual(pages, recognized)
+        self.assertEqual(ocr.call_count, 2)
+
+    def test_multi_page_tiff_routes_each_frame_through_ocr(self):
+        from PIL import Image
+        import io
+
+        output = io.BytesIO()
+        first = Image.new("RGB", (20, 20), "white")
+        second = Image.new("RGB", (20, 20), "black")
+        first.save(output, format="TIFF", save_all=True, append_images=[second])
+        first.close()
+        second.close()
+        recognized = [
+            "Recognized first scanned page with enough content for validation.",
+            "Recognized second scanned page with enough content for validation.",
+        ]
+        with patch.object(ingestion, "_ocr_available", return_value=True), \
+                patch.object(ingestion, "_ocr_image", side_effect=recognized) as ocr:
+            record, created = ingestion.ingest("scans.tiff", output.getvalue())
+
+        self.assertTrue(created)
+        self.assertEqual(record["ingestion_status"], "ready")
+        self.assertEqual(data.get_ingested_document(record["doc_id"])["page_texts"], recognized)
+        self.assertEqual(ocr.call_count, 2)
 
     def test_docx_import_extracts_text_without_changing_original(self):
         from docx import Document
@@ -274,6 +426,149 @@ class IngestionTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 403)
         self.assertIsNone(data.get_doc(record["doc_id"])["sent_to"])
+
+    def test_api_fails_closed_even_when_request_contains_a_person(self):
+        response = self.client.get("/api/data")
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn("docs", response.json())
+        answer = self.client.post(
+            "/api/ask", json={"person": "教學組長", "question": "請列出公文內容"}
+        )
+        self.assertEqual(answer.status_code, 401)
+        self.assertNotIn(SAMPLE_TEXT, answer.text)
+
+    def test_invalid_or_failed_provider_never_returns_document_content(self):
+        record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))
+        app.app.state.auth_provider = _TestProvider(error=RuntimeError(SAMPLE_TEXT))
+        response = self.client.get(f"/api/ingested/{record['doc_id']}/original")
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn(SAMPLE_TEXT, response.text)
+
+        app.app.state.auth_provider = _TestProvider(value={"subject": "forged"})
+        response = self.client.get("/api/data")
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn(SAMPLE_TEXT, response.text)
+
+    def test_teacher_reads_only_own_received_documents_and_cannot_spoof_person(self):
+        data.save("D007", sent_to="教學組長")
+        data.save("D009", sent_to="註冊組長")
+        principal = self.authorize(
+            "documents:read_assigned",
+            person="教學組長",
+            document_ids=frozenset({"D007", "D009"}),
+        )
+        listing = self.client.get("/api/data")
+        self.assertEqual(listing.status_code, 200, listing.text)
+        ids = {document["id"] for document in listing.json()["docs"]}
+        self.assertIn("D007", ids)
+        self.assertNotIn("D009", ids)
+
+        spoof = self.client.post(
+            "/api/ask", json={"person": "註冊組長", "question": "讀其他人的公文"}
+        )
+        self.assertEqual(spoof.status_code, 403)
+
+        with patch.object(agent, "ask", return_value={"answer": "ok", "found": False, "sources": []}) as ask:
+            own = self.client.post(
+                "/api/ask", json={"person": "教學組長", "question": "我的公文呢？"}
+            )
+        self.assertEqual(own.status_code, 200, own.text)
+        ask.assert_called_once_with("教學組長", "我的公文呢？", allowed_doc_ids={"D007", "D009"})
+        self.assertEqual(principal.subject, "test-subject")
+
+    def test_authenticated_but_unauthorized_cannot_list_or_assign(self):
+        app.app.state.auth_provider = _TestProvider(auth.Principal(subject="reader-only"))
+        listing = self.client.get("/api/data")
+        self.assertEqual(listing.status_code, 403)
+        classify = self.client.post("/api/docs/D007/assign", json={})
+        self.assertEqual(classify.status_code, 403)
+        self.assertNotIn(SAMPLE_TEXT, listing.text + classify.text)
+
+    def test_document_id_scope_is_enforced_before_original_is_returned(self):
+        record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))
+        self.authorize("documents:read_all", document_ids=frozenset({"some-other-doc"}))
+        response = self.client.get(f"/api/ingested/{record['doc_id']}/original")
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn(SAMPLE_TEXT, response.text)
+
+    def test_review_actions_require_permission_reason_and_keep_original_suggestion(self):
+        fake_result = {
+            "recipient": "教學組長",
+            "topic": "課程教學",
+            "action": "要辦理",
+            "reason": "初分理由",
+            "evidence": SAMPLE_TEXT[:20],
+            "responsibility_basis": "課業輔導",
+            "uncertainty": "建議覆核",
+            "steps": [],
+        }
+        self.authorize(
+            "documents:read_all", "documents:ingest", "documents:classify",
+            "documents:review",
+        )
+        with patch.object(agent, "assign", return_value=fake_result):
+            ingested = self.client.post(
+                "/api/ingest",
+                data={"allow_ai": "true"},
+                files=[("files", ("review.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
+            )
+        doc_id = ingested.json()["documents"][0]["id"]
+
+        app.app.state.auth_provider = _TestProvider(auth.Principal(
+            subject="no-review-permission",
+            permissions=frozenset({"documents:read_all"}),
+            document_ids=frozenset({"*"}),
+        ))
+        denied = self.client.post(
+            f"/api/docs/{doc_id}/review",
+            json={"decision": "confirm", "recipient": "教學組長", "reason": "確認"},
+        )
+        self.assertEqual(denied.status_code, 403)
+        self.assertIsNone(data.get_doc(doc_id)["sent_to"])
+
+        reviewer = auth.Principal(
+            subject="verified-test-reviewer",
+            roles=frozenset({"clerk"}),
+            permissions=frozenset({"documents:read_all", "documents:review"}),
+            document_ids=frozenset({"*"}),
+        )
+        app.app.state.auth_provider = _TestProvider(reviewer)
+        for decision, recipient, reason in [
+            ("confirm", "教學組長", "確認 AI 建議"),
+            ("reassign", "註冊組長", "依權責改派"),
+            ("reject", None, "拒絕不適用的建議"),
+        ]:
+            response = self.client.post(
+                f"/api/docs/{doc_id}/review",
+                json={"decision": decision, "recipient": recipient, "reason": reason},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        final = data.get_doc(doc_id)
+        self.assertEqual(final["recipient"], "教學組長")
+        self.assertIsNone(final["sent_to"])
+        self.assertEqual(final["review_status"], "rejected")
+        connection = data._connect()
+        events = connection.execute(
+            """select decision, original_suggestion, selected_recipient, actor, reason, created_at
+               from review_events where doc_id = ? order by review_id""", (doc_id,)
+        ).fetchall()
+        connection.close()
+        self.assertEqual([row["decision"] for row in events], ["confirm", "reassign", "reject"])
+        self.assertTrue(all(row["original_suggestion"] == "教學組長" for row in events))
+        self.assertEqual([row["selected_recipient"] for row in events],
+                         ["教學組長", "註冊組長", None])
+        self.assertTrue(all(row["actor"] == "verified-test-reviewer" for row in events))
+        self.assertEqual([row["reason"] for row in events],
+                         ["確認 AI 建議", "依權責改派", "拒絕不適用的建議"])
+        self.assertTrue(all(row["created_at"] for row in events))
+
+    def test_legacy_send_endpoint_cannot_bypass_review_audit(self):
+        data.save("D007", recipient="教學組長", topic="課程教學", action="要辦理", reason="建議")
+        self.authorize("documents:review", document_ids=frozenset({"D007"}))
+        response = self.client.post("/api/docs/D007/send", json={"to": "註冊組長"})
+        self.assertEqual(response.status_code, 403)
+        self.assertIsNone(data.get_doc("D007")["sent_to"])
 
     def test_assignment_requires_exact_document_and_responsibility_evidence(self):
         record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))

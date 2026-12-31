@@ -259,7 +259,7 @@ evidence 必須逐字摘錄公文原文；responsibility_basis 必須逐字摘�
     })
 
 
-def ask(person: str, question: str) -> dict:
+def ask(person: str, question: str, allowed_doc_ids: set[str] | None = None) -> dict:
     """回答一位老師的問題。這位老師收到的公文，是 sent_to 等於 person 的那些。
 
     回傳：
@@ -270,7 +270,11 @@ def ask(person: str, question: str) -> dict:
     """
     if person not in data.PEOPLE:
         raise AgentError("找不到這位老師的身分")
-    accessible = {doc["id"]: doc for doc in data.all_docs() if doc["sent_to"] == person}
+    accessible = {
+        doc["id"]: doc for doc in data.all_docs()
+        if doc["sent_to"] == person
+        and (allowed_doc_ids is None or doc["id"] in allowed_doc_ids)
+    }
     read_docs: set[str] = set()
     tools = [
         _tool("list_accessible_documents", "列出這位老師實際收到的公文，只回傳可供搜尋的基本資料。", {}),

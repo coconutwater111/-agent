@@ -36,6 +36,8 @@
   #dropzone { border:1px dashed var(--muted); border-radius:8px; padding:.45rem .7rem; }
   #dropzone.dragging { background:var(--soft); border-color:var(--accent); }
   #upload-input { display:none; }
+  #review-reason { width:100%; min-height:4rem; margin:.5rem 0; }
+  #allow-ai-note { max-width:32rem; font-size:.8rem; }
 
   #right { display:flex; flex-direction:column; min-height:0; }
   #doc { flex:1; overflow:auto; padding:1.25rem 1.5rem; }
@@ -123,6 +125,7 @@ async function uploadFiles(files) {
   await run(async () => {
     const body = new FormData();
     for (const file of files) body.append("files", file);
+    body.append("allow_ai", String($("#allow-ai").checked));
     const response = await fetch("/api/ingest", { method: "POST", body });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.detail || `匯入失敗 ${response.status}`);
@@ -156,10 +159,25 @@ const classify = (list) => run(async () => {
   say(`完成，共 ${list.length} 份。請看過再傳送。`);
 });
 
-const send = (list) => run(async () => {
-  for (const [id, to] of list) update(await api(`/api/docs/${id}/send`, { to }));
-  say(list.length === 1 ? `已傳給${list[0][1]}` : `已傳送 ${list.length} 份`);
-});
+function reviewDocument(d, decision) {
+  return run(async () => {
+    const reason = $("#review-reason").value.trim();
+    if (!reason) throw new Error("請填寫覆核理由");
+    const recipient = decision === "confirm" ? d.recipient :
+      decision === "reassign" ? $("#review-recipient").value : null;
+    update(await api(`/api/docs/${d.id}/review`, { decision, recipient, reason }));
+    say(decision === "reject" ? "已拒絕初分建議" : "已記錄人工覆核");
+  });
+}
+
+function classifyAfterClearance(d) {
+  return run(async () => {
+    const reason = $("#review-reason").value.trim();
+    if (!reason) throw new Error("請說明為何確認此文件可送一般 Agent 處理");
+    update(await api(`/api/docs/${d.id}/classify`, { reason }));
+    say("已完成授權後初分");
+  });
+}
 
 function draw() {
   const person_button = (name, count) =>
@@ -181,32 +199,34 @@ function draw() {
 
   if (person === CLERK) {
     const matches = (d) => {
-      const text = `${d.id} ${d.subject} ${d.issuer} ${d.original_filename ?? ""}`.toLocaleLowerCase();
+      const text = `${d.id} ${d.subject} ${d.issuer} ${d.original_filename ?? ""} ${d.date} ${d.recipient ?? ""} ${d.sent_to ?? ""}`.toLocaleLowerCase();
       const filterMatch = queueFilter === "all" ||
         (queueFilter === "awaiting" && !d.sent_to) ||
         (queueFilter === "suggested" && !d.sent_to && d.recipient) ||
         (queueFilter === "needs_ocr" && d.ingestion_status === "needs_ocr") ||
         (queueFilter === "incomplete" && d.ingestion_status === "incomplete") ||
+        (queueFilter === "human" && (d.classification_status === "blocked" || d.classification_status === "error")) ||
         (queueFilter === "sent" && d.sent_to);
       return filterMatch && text.includes(query.toLocaleLowerCase());
     };
     const visible = docs.filter(matches).filter((d) => !d.sent_to);
-    const todo = waiting().filter((d) => !d.recipient && readyForAssignment(d) && d.classification_status !== "processing");
-    const suggested = waiting().filter((d) => d.recipient && !d.ingestion_status);
+    const todo = waiting().filter((d) => !d.recipient && readyForAssignment(d)
+      && d.classification_status !== "processing" && (!d.ingestion_status || d.ai_processing_allowed));
     const sent = docs.filter((d) => d.sent_to).filter(matches);
     const queueSelect = el("select", { ariaLabel: "篩選收文狀態",
       onchange: (e) => { queueFilter = e.target.value; draw(); } },
-      ...[["all", "所有收文"], ["awaiting", "待處理"], ["suggested", "有初分建議"], ["needs_ocr", "待 OCR"], ["incomplete", "不完整"], ["sent", "已傳送"]]
+      ...[["all", "所有收文"], ["awaiting", "待處理"], ["suggested", "有初分建議"], ["needs_ocr", "待 OCR"], ["incomplete", "不完整"], ["human", "需人工處理"], ["sent", "已傳送"]]
         .map(([value, label]) => el("option", { value, textContent: label })));
     queueSelect.value = queueFilter;
     $("#list").replaceChildren(
       el("div", { id: "tools" },
         el("button", { className: "main", textContent: `Agent 分派 ${todo.length} 份`, disabled: busy || !todo.length, onclick: () => classify(todo) }),
-        el("button", { textContent: `照建議傳送 ${suggested.length} 份`, disabled: busy || !suggested.length,
-          onclick: () => send(suggested.map((d) => [d.id, d.recipient])) }),
         el("label", { id: "dropzone", textContent: "匯入／拖曳公文" },
           el("input", { id: "upload-input", type: "file", multiple: true,
-            accept: ".pdf,.docx,.txt,.png,.jpg,.jpeg,.tif,.tiff" }))),
+            accept: ".pdf,.docx,.txt,.png,.jpg,.jpeg,.tif,.tiff" })),
+        el("label", {}, el("input", { id: "allow-ai", type: "checkbox" }),
+          el("span", { id: "allow-ai-note",
+            textContent: "我已確認本批每份文件均非密件／非限制資料，並可送一般 Agent 初分（需授權角色；未勾選則只登錄、不送模型）" }))),
       el("div", { id: "queue-filters" },
         el("input", { type: "search", ariaLabel: "搜尋公文", placeholder: "搜尋編號、主旨或發文機關",
           value: query, oninput: (e) => { query = e.target.value; draw(); const input = $('#list input[type=search]'); input.focus(); input.setSelectionRange(query.length, query.length); } }),
@@ -237,10 +257,20 @@ function drawDoc() {
             .flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))
         : el("p", { className: "muted", textContent: "還沒處理。" }),
       person === CLERK && el("div", { className: "row" },
-        el("button", { textContent: d.recipient ? "重新判斷" : "Agent 分派", disabled: busy, onclick: () => classify([d]) }),
-        !d.ingestion_status && select,
-        !d.ingestion_status && el("button", { className: "main", textContent: d.sent_to ? "改傳" : "傳送", disabled: busy, onclick: () => send([[d.id, select.value]]) }),
-        d.ingestion_status && el("span", { className: "muted", textContent: "Agent 初分僅供參考；正式確認／改派需登入授權，本版本尚未提供，故不開放傳送。" })),
+        d.ingestion_status && !d.ai_processing_allowed
+          ? el("button", { textContent: "授權後送一般 Agent 初分", disabled: busy,
+              onclick: () => classifyAfterClearance(d) })
+          : el("button", { textContent: d.recipient ? "重新判斷" : "Agent 分派", disabled: busy,
+              onclick: () => classify([d]) }),
+        select,
+        el("button", { textContent: "採納建議", disabled: busy || !d.recipient,
+          onclick: () => reviewDocument(d, "confirm") }),
+        el("button", { textContent: "拒絕建議", disabled: busy, onclick: () => reviewDocument(d, "reject") }),
+        el("button", { className: "main", textContent: "改派", disabled: busy,
+          onclick: () => reviewDocument(d, "reassign") })),
+      person === CLERK && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫確認、拒絕或改派理由", disabled: busy }),
+      person === CLERK && el("p", { className: "muted",
+        textContent: "Agent 初分只是建議；覆核 API 僅接受已驗證 provider 授予的權限。尚未設定學校登入服務時，操作會被拒絕。" }),
       stepsLine(d.steps));
   }
   $("#doc").replaceChildren(
@@ -248,12 +278,17 @@ function drawDoc() {
     el("p", { className: "muted" }, `${d.issuer}　${d.doc_no}　${d.date}　`,
       el("a", { href: d.url, target: "_blank", rel: "noreferrer", textContent: d.original_filename ? "下載原始檔" : "開啟原始 PDF" })),
     d.ingestion_status && el("p", { className: "muted" },
-      `收文狀態：${d.ingestion_status}；初分狀態：${d.classification_status}；${d.status_detail || d.classification_detail || ""}`),
+      `收文狀態：${d.ingestion_status}；初分狀態：${d.classification_status}；覆核狀態：${d.review_status}；${d.status_detail || d.classification_detail || ""}`),
     ...(box ? [box] : []),
     d.evidence && el("p", {}, el("strong", { textContent: "原文依據：" }), d.evidence),
     d.responsibility_basis && el("p", {}, el("strong", { textContent: "職掌依據：" }), d.responsibility_basis),
     d.uncertainty && el("p", {}, el("strong", { textContent: "不確定性／例外：" }), d.uncertainty),
-    el("pre", { textContent: d.text ?? "這份還沒有全文，只有主旨。執行 python get_docs.py 可以下載。" }));
+    d.page_texts?.length
+      ? el("div", {}, ...d.page_texts.map((text, index) =>
+          el("section", { className: "box" },
+            el("h3", { textContent: `第 ${index + 1} 頁 OCR／擷取文字` }),
+            el("pre", { textContent: text || "此頁沒有可讀取的文字；請檢視上方原始文件。" }))))
+      : el("pre", { textContent: d.text ?? "這份還沒有全文，只有主旨。執行 python get_docs.py 可以下載。" }));
 }
 
 // agent 用過的工具，紅字是被擋下來、它自己修正的步驟

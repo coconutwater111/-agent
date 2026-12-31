@@ -57,6 +57,7 @@ def _ensure_schema():
                 issuer text not null,
                 doc_no text not null,
                 date text not null,
+                source text not null default 'legacy-import',
                 page_count integer not null,
                 page_texts text not null,
                 text text not null,
@@ -64,8 +65,25 @@ def _ensure_schema():
                 status_detail text not null,
                 classification_status text not null default 'pending',
                 classification_detail text not null default '',
+                ai_processing_allowed integer not null default 0,
+                review_status text not null default 'pending',
                 created_at text not null
             )""")
+            ingested_columns = {
+                row["name"] for row in conn.execute("pragma table_info(ingested_documents)")
+            }
+            if "source" not in ingested_columns:
+                conn.execute(
+                    "alter table ingested_documents add column source text not null default 'legacy-import'"
+                )
+            if "review_status" not in ingested_columns:
+                conn.execute(
+                    "alter table ingested_documents add column review_status text not null default 'pending'"
+                )
+            if "ai_processing_allowed" not in ingested_columns:
+                conn.execute(
+                    "alter table ingested_documents add column ai_processing_allowed integer not null default 0"
+                )
             conn.execute("""create table if not exists audit_events (
                 event_id integer primary key,
                 doc_id text not null,
@@ -75,6 +93,33 @@ def _ensure_schema():
                 created_at text not null
             )""")
             conn.execute("create index if not exists audit_events_doc_id on audit_events(doc_id, event_id)")
+            conn.execute("""create table if not exists review_events (
+                review_id integer primary key,
+                doc_id text not null,
+                decision text not null,
+                original_suggestion text not null,
+                selected_recipient text,
+                actor text not null,
+                reason text not null,
+                created_at text not null
+            )""")
+            conn.execute("create index if not exists review_events_doc_id on review_events(doc_id, review_id)")
+            conn.execute("""create table if not exists classification_runs (
+                run_id integer primary key,
+                doc_id text not null,
+                recipient text not null,
+                topic text not null,
+                action text not null,
+                reason text not null,
+                evidence text not null,
+                responsibility_basis text not null,
+                uncertainty text not null,
+                steps text not null,
+                created_at text not null
+            )""")
+            conn.execute(
+                "create index if not exists classification_runs_doc_id on classification_runs(doc_id, run_id)"
+            )
             conn.commit()
             _SCHEMA_READY.add(database)
         except Exception:
@@ -100,6 +145,21 @@ def save(doc_id: str, **values):
             columns = ", ".join(f"{name} = ?" for name in values)  # 欄位名稱只來自程式，不是使用者輸入
             if columns:
                 conn.execute(f"update results set {columns} where doc_id = ?", (*values.values(), doc_id))
+            if {
+                "recipient", "topic", "action", "reason", "evidence",
+                "responsibility_basis", "uncertainty", "steps",
+            } <= values.keys():
+                conn.execute(
+                    """insert into classification_runs (
+                        doc_id, recipient, topic, action, reason, evidence,
+                        responsibility_basis, uncertainty, steps, created_at
+                    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        doc_id, values["recipient"], values["topic"], values["action"],
+                        values["reason"], values["evidence"], values["responsibility_basis"],
+                        values["uncertainty"], values["steps"], datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
     finally:
         conn.close()
 
@@ -118,21 +178,30 @@ def register_ingested_document(document: dict) -> tuple[dict, bool]:
             conn.execute(
                 """insert into ingested_documents (
                     doc_id, sha256, original_filename, stored_path, file_type, subject, issuer,
-                    doc_no, date, page_count, page_texts, text, ingestion_status,
-                    status_detail, classification_status, classification_detail, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?)""",
+                    doc_no, date, source, page_count, page_texts, text, ingestion_status,
+                    status_detail, classification_status, classification_detail, ai_processing_allowed,
+                    review_status, created_at
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, 'pending', ?)""",
                 (
                     document["doc_id"], document["sha256"], document["original_filename"],
                     document["stored_path"], document["file_type"], document["subject"],
-                    document["issuer"], document["doc_no"], document["date"],
+                    document["issuer"], document["doc_no"], document["date"], document["source"],
                     document["page_count"], json.dumps(document["page_texts"], ensure_ascii=False),
-                    document["text"], document["ingestion_status"], document["status_detail"], now,
+                    document["text"], document["ingestion_status"], document["status_detail"],
+                    int(document["ai_processing_allowed"]), now,
                 ),
             )
             conn.execute(
                 "insert into audit_events (doc_id, event_type, actor, details, created_at) values (?, ?, ?, ?, ?)",
                 (document["doc_id"], "received", "system", document["ingestion_status"], now),
             )
+            if document["ai_processing_allowed"]:
+                conn.execute(
+                    """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                       values (?, ?, ?, ?, ?)""",
+                    (document["doc_id"], "ai_processing_cleared", document["clearance_actor"],
+                     "Uploader confirmed this document is permitted for general-agent processing.", now),
+                )
             created = conn.execute(
                 "select * from ingested_documents where doc_id = ?", (document["doc_id"],)
             ).fetchone()
@@ -180,8 +249,8 @@ def claim_ingested_classification(doc_id: str) -> bool:
             cursor = conn.execute(
                 """update ingested_documents
                    set classification_status = 'processing', classification_detail = ''
-                   where doc_id = ? and ingestion_status = 'ready'
-                   and classification_status in ('pending', 'error', 'classified')""",
+                   where doc_id = ? and ingestion_status = 'ready' and ai_processing_allowed = 1
+                   and classification_status in ('pending', 'error', 'classified', 'blocked')""",
                 (doc_id,),
             )
             if cursor.rowcount:
@@ -191,6 +260,29 @@ def claim_ingested_classification(doc_id: str) -> bool:
                 )
                 return True
             return False
+    finally:
+        conn.close()
+
+
+def clear_ingested_for_ai(doc_id: str, *, actor: str, reason: str):
+    if not reason.strip():
+        raise ValueError("human clearance reason is required")
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        with conn:
+            cursor = conn.execute(
+                """update ingested_documents set ai_processing_allowed = 1
+                   where doc_id = ? and ingestion_status = 'ready'""",
+                (doc_id,),
+            )
+            if not cursor.rowcount:
+                raise ValueError("document is missing or has not passed integrity checks")
+            conn.execute(
+                """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                   values (?, ?, ?, ?, ?)""",
+                (doc_id, "ai_processing_cleared", actor, reason.strip(), now),
+            )
     finally:
         conn.close()
 
@@ -216,6 +308,67 @@ def recover_abandoned_classifications():
                     "insert into audit_events (doc_id, event_type, actor, details, created_at) values (?, ?, ?, ?, ?)",
                     [(row["doc_id"], "classification_interrupted", "system", detail, now) for row in rows],
                 )
+    finally:
+        conn.close()
+
+
+def record_review(doc_id: str, *, decision: str, recipient: str | None, actor: str, reason: str):
+    decisions = {"confirm", "reject", "reassign"}
+    if decision not in decisions:
+        raise ValueError(f"Unknown review decision: {decision}")
+    if not reason.strip():
+        raise ValueError("review reason is required")
+    if decision == "reject" and recipient is not None:
+        raise ValueError("reject decision cannot include a recipient")
+    if decision in {"confirm", "reassign"} and recipient not in PEOPLE:
+        raise ValueError("recipient must be a configured unit")
+
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        with conn:
+            document = conn.execute(
+                "select classification_status from ingested_documents where doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+            if document and document["classification_status"] != "classified":
+                raise ValueError("only successfully classified documents can be reviewed")
+            result = conn.execute(
+                "select recipient from results where doc_id = ?", (doc_id,)
+            ).fetchone()
+            if not result or not result["recipient"]:
+                raise ValueError("document has no initial assignment suggestion")
+            original_suggestion = result["recipient"]
+            if decision == "confirm" and recipient != original_suggestion:
+                raise ValueError("confirm must accept the original suggestion; use reassign to change it")
+
+            review_status = {
+                "confirm": "confirmed",
+                "reject": "rejected",
+                "reassign": "reassigned",
+            }[decision]
+            sent_to = None if decision == "reject" else recipient
+            conn.execute(
+                "update results set sent_to = ? where doc_id = ?", (sent_to, doc_id)
+            )
+            if document:
+                conn.execute(
+                    "update ingested_documents set review_status = ? where doc_id = ?",
+                    (review_status, doc_id),
+                )
+            conn.execute(
+                """insert into review_events (
+                    doc_id, decision, original_suggestion, selected_recipient, actor, reason, created_at
+                ) values (?, ?, ?, ?, ?, ?, ?)""",
+                (doc_id, decision, original_suggestion, sent_to, actor, reason.strip(), now),
+            )
+            conn.execute(
+                """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                   values (?, ?, ?, ?, ?)""",
+                (doc_id, f"review_{decision}", actor,
+                 json.dumps({"from": original_suggestion, "to": sent_to, "reason": reason.strip()},
+                            ensure_ascii=False), now),
+            )
     finally:
         conn.close()
 
