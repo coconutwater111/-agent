@@ -167,6 +167,9 @@ def assign(doc_id: str) -> dict:
         topic      主題，data.TOPICS 其中一個
         action     處理動作，data.ACTIONS 其中一個
         reason     一句話說明為什麼
+        evidence   程式驗證過的公文原文摘錄
+        responsibility_basis  程式驗證過的人員職掌摘錄
+        uncertainty  不確定性或人工覆核提醒
         steps      用過的工具，例如 [{"label": "讀公文", "detail": "", "ok": True}]
                    被程式擋下來的步驟，ok 是 False，detail 寫原因
     """
@@ -175,6 +178,8 @@ def assign(doc_id: str) -> dict:
         raise AgentError(f"找不到公文 {doc_id}")
     if not doc["text"] or not doc["text"].strip():
         raise AgentError(f"公文 {doc_id} 沒有可讀取的全文")
+    if doc.get("ingestion_status") and doc["ingestion_status"] != "ready":
+        raise AgentError(f"公文尚未完成收文檢查：{doc.get('status_detail') or doc['ingestion_status']}")
 
     read_docs: set[str] = set()
     tools = [
@@ -182,12 +187,15 @@ def assign(doc_id: str) -> dict:
             "doc_id": {"type": "string"},
         }, ["doc_id"]),
         _tool("list_responsibilities", "查看收件人名單及每位人員負責事項。", {}),
-        _tool("finish_assignment", "完成分派建議；只有在已讀取公文全文後才能呼叫。", {
+        _tool("finish_assignment", "完成分派建議；只有在已讀取公文全文後才能呼叫。evidence 必須是公文原文的逐字摘錄，responsibility_basis 必須是該收件人職掌的逐字摘錄。", {
             "recipient": {"type": "string", "enum": list(data.PEOPLE)},
             "topic": {"type": "string", "enum": data.TOPICS},
             "action": {"type": "string", "enum": data.ACTIONS},
             "reason": {"type": "string"},
-        }, ["recipient", "topic", "action", "reason"]),
+            "evidence": {"type": "string"},
+            "responsibility_basis": {"type": "string"},
+            "uncertainty": {"type": "string"},
+        }, ["recipient", "topic", "action", "reason", "evidence", "responsibility_basis", "uncertainty"]),
     ]
 
     def dispatch(name: str, arguments: dict) -> tuple[dict, str, dict | None]:
@@ -207,6 +215,9 @@ def assign(doc_id: str) -> dict:
             topic = arguments.get("topic")
             action = arguments.get("action")
             reason = arguments.get("reason")
+            evidence = arguments.get("evidence")
+            responsibility_basis = arguments.get("responsibility_basis")
+            uncertainty = arguments.get("uncertainty")
             if not isinstance(recipient, str) or recipient not in data.PEOPLE:
                 raise _ToolFailure(f"收件人必須是以下其中一位：{'、'.join(data.PEOPLE)}")
             if not isinstance(topic, str) or topic not in data.TOPICS:
@@ -215,11 +226,21 @@ def assign(doc_id: str) -> dict:
                 raise _ToolFailure(f"處理動作必須是以下其中一項：{'、'.join(data.ACTIONS)}")
             if not isinstance(reason, str) or not reason.strip():
                 raise _ToolFailure("reason 不可空白，請依公文內容說明判斷理由")
+            if not isinstance(evidence, str) or not evidence.strip() or evidence not in doc["text"]:
+                raise _ToolFailure("evidence 必須是已讀公文中的逐字原文摘錄，請重新讀取並引用")
+            if (not isinstance(responsibility_basis, str) or not responsibility_basis.strip()
+                    or responsibility_basis not in data.PEOPLE[recipient]):
+                raise _ToolFailure("responsibility_basis 必須逐字引用該收件人的職掌，請先查職掌再修正")
+            if not isinstance(uncertainty, str) or not uncertainty.strip():
+                raise _ToolFailure("uncertainty 不可空白；請說明分類不確定性或仍需人工覆核")
             assignment = {
                 "recipient": recipient,
                 "topic": topic,
                 "action": action,
                 "reason": reason.strip(),
+                "evidence": evidence,
+                "responsibility_basis": responsibility_basis,
+                "uncertainty": uncertainty.strip(),
             }
             return {"accepted": True, **assignment}, "分派建議已通過程式檢查", assignment
         raise _ToolFailure(f"未知工具 {name!r}；請使用提供的工具")
@@ -229,6 +250,7 @@ def assign(doc_id: str) -> dict:
 本校不是任何活動的承辦學校；公文原有受文者視為本校也收到同一份。
 處理動作定義：要辦理＝學校需要採取行動；要轉知＝只需告知師生或同仁；僅知悉＝沒有要學校做的事。
 選擇最適合的現有收件人、主題與處理動作，reason 用一句繁體中文說明依據。只可使用工具列出的選項。
+evidence 必須逐字摘錄公文原文；responsibility_basis 必須逐字摘錄所選收件人的職掌。uncertainty 說明任何模糊處，或指出需人工覆核。
 若工具回報錯誤，理解錯誤原因並自行修正。"""
     return _run_tool_agent(prompt, f"請分派公文 {doc_id}。", tools, dispatch, {
         "read_document": "讀公文",
@@ -237,7 +259,7 @@ def assign(doc_id: str) -> dict:
     })
 
 
-def ask(person: str, question: str) -> dict:
+def ask(person: str, question: str, allowed_doc_ids: set[str] | None = None) -> dict:
     """回答一位老師的問題。這位老師收到的公文，是 sent_to 等於 person 的那些。
 
     回傳：
@@ -248,7 +270,11 @@ def ask(person: str, question: str) -> dict:
     """
     if person not in data.PEOPLE:
         raise AgentError("找不到這位老師的身分")
-    accessible = {doc["id"]: doc for doc in data.all_docs() if doc["sent_to"] == person}
+    accessible = {
+        doc["id"]: doc for doc in data.all_docs()
+        if doc["sent_to"] == person
+        and (allowed_doc_ids is None or doc["id"] in allowed_doc_ids)
+    }
     read_docs: set[str] = set()
     tools = [
         _tool("list_accessible_documents", "列出這位老師實際收到的公文，只回傳可供搜尋的基本資料。", {}),
