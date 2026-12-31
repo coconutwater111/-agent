@@ -104,12 +104,33 @@ class IngestionTests(unittest.TestCase):
             "insert into results values (?, ?, ?, ?, ?, ?, ?)",
             ("D007", "教學組長", "課程教學", "要辦理", "既有理由", "[]", None),
         )
+        connection.execute("""create table ingested_documents (
+            doc_id text primary key, sha256 text not null unique,
+            original_filename text not null, stored_path text not null,
+            file_type text not null, subject text not null, issuer text not null,
+            doc_no text not null, date text not null, page_count integer not null,
+            page_texts text not null, text text not null,
+            ingestion_status text not null, status_detail text not null,
+            classification_status text not null default 'pending',
+            classification_detail text not null default '', created_at text not null
+        )""")
+        connection.execute(
+            """insert into ingested_documents values (
+                'INlegacy', 'legacy-hash', 'legacy.txt', 'legacy.txt', 'txt',
+                '舊收文', '舊機關', '', '', 1, '["舊頁面"]', '舊內容',
+                'ready', '', 'classified', '', '2025-01-01T00:00:00+00:00'
+            )"""
+        )
         connection.commit()
         connection.close()
 
         connection = data._connect()
         preserved = connection.execute(
             "select doc_id, recipient, reason from results where doc_id = 'D007'"
+        ).fetchone()
+        legacy_ingested = connection.execute(
+            """select doc_id, text, source, ai_processing_allowed, review_status
+               from ingested_documents where doc_id = 'INlegacy'"""
         ).fetchone()
         result_columns = {row["name"] for row in connection.execute("pragma table_info(results)")}
         tables = {row["name"] for row in connection.execute(
@@ -118,6 +139,10 @@ class IngestionTests(unittest.TestCase):
         connection.close()
 
         self.assertEqual(tuple(preserved), ("D007", "教學組長", "既有理由"))
+        self.assertEqual(
+            tuple(legacy_ingested),
+            ("INlegacy", "舊內容", "legacy-import", 0, "pending"),
+        )
         self.assertTrue({"evidence", "responsibility_basis", "uncertainty"} <= result_columns)
         self.assertTrue({"ingested_documents", "audit_events"} <= tables)
 
@@ -203,6 +228,31 @@ class IngestionTests(unittest.TestCase):
         self.assertIn("不支援", outcomes[2]["error"])
         self.assertEqual(len([d for d in response.json()["items"] if d.get("original_filename")]), 2)
 
+    def test_unreadable_pdf_keeps_original_and_duplicate_is_reported_without_success(self):
+        self.authorize("documents:read_all", "documents:ingest")
+        payload = b"%PDF-1.4\nnot a valid PDF document"
+        with patch.object(agent, "assign") as mocked:
+            first = self.client.post(
+                "/api/ingest",
+                files=[("files", ("broken.pdf", payload, "application/pdf"))],
+            )
+            duplicate = self.client.post(
+                "/api/ingest",
+                files=[("files", ("broken-copy.pdf", payload, "application/pdf"))],
+            )
+
+        self.assertEqual(first.status_code, 200, first.text)
+        outcome = first.json()["documents"][0]
+        self.assertEqual(outcome["ingestion_status"], "incomplete")
+        self.assertIn("讀取失敗", outcome["status_detail"])
+        self.assertEqual(outcome["classification_status"], "blocked")
+        self.assertTrue(duplicate.json()["documents"][0]["duplicate"])
+        self.assertEqual(duplicate.json()["documents"][0]["id"], outcome["id"])
+        record = data.get_ingested_document(outcome["id"])
+        self.assertEqual(record["source"], "browser_upload")
+        self.assertEqual(data.original_path(outcome["id"]).read_bytes(), payload)
+        mocked.assert_not_called()
+
     def test_failed_classification_preserves_document_and_does_not_retry_duplicate(self):
         self.authorize("documents:read_all", "documents:ingest", "documents:classify")
         payload = SAMPLE_TEXT.encode("utf-8")
@@ -222,6 +272,51 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(
             data.original_path(first.json()["documents"][0]["id"]).read_bytes(), payload
         )
+
+    def test_authorized_retry_recovers_failed_classification_without_changing_original(self):
+        self.authorize("documents:read_all", "documents:ingest", "documents:classify")
+        payload = SAMPLE_TEXT.encode("utf-8")
+        result = {
+            "recipient": "教學組長",
+            "topic": "課程教學",
+            "action": "要辦理",
+            "reason": "文件說明課業輔導作業。",
+            "evidence": SAMPLE_TEXT[:20],
+            "responsibility_basis": "課業輔導",
+            "uncertainty": "建議仍需覆核。",
+            "steps": [],
+        }
+        with patch.object(agent, "assign", side_effect=[
+            agent.AgentError("temporary model failure"), result,
+        ]) as mocked:
+            imported = self.client.post(
+                "/api/ingest",
+                data={"allow_ai": "true"},
+                files=[("files", ("retry.txt", payload, "text/plain"))],
+            )
+            doc_id = imported.json()["documents"][0]["id"]
+            self.assertEqual(
+                imported.json()["documents"][0]["classification_status"], "error"
+            )
+            retried = self.client.post(f"/api/docs/{doc_id}/assign", json={})
+
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(retried.json()["classification_status"], "classified")
+        self.assertEqual(mocked.call_count, 2)
+        self.assertEqual(data.original_path(doc_id).read_bytes(), payload)
+        self.assertIsNone(data.get_doc(doc_id)["sent_to"])
+        connection = data._connect()
+        statuses = [
+            row["event_type"] for row in connection.execute(
+                """select event_type from audit_events where doc_id = ?
+                   and event_type like 'classification_%' order by event_id""", (doc_id,)
+            )
+        ]
+        connection.close()
+        self.assertEqual(statuses, [
+            "classification_processing", "classification_error",
+            "classification_processing", "classification_classified",
+        ])
 
     def test_ai_processing_requires_explicit_human_clearance_and_permission(self):
         self.authorize("documents:read_all", "documents:ingest")

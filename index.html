@@ -194,6 +194,8 @@ function draw() {
         d.sent_to ? `已傳給${d.sent_to}` :
           d.ingestion_status === "needs_ocr" ? "待 OCR" :
           d.ingestion_status === "incomplete" ? "資料不完整，需檢查" :
+          d.classification_status === "processing" ? "Agent 處理中" :
+          d.classification_status === "blocked" ? "需人工處理" :
           d.classification_status === "error" ? "初分失敗，可重試" :
           d.recipient ? `Agent 建議：${d.recipient}` : "還沒處理" }));
 
@@ -228,7 +230,7 @@ function draw() {
           el("span", { id: "allow-ai-note",
             textContent: "我已確認本批每份文件均非密件／非限制資料，並可送一般 Agent 初分（需授權角色；未勾選則只登錄、不送模型）" }))),
       el("div", { id: "queue-filters" },
-        el("input", { type: "search", ariaLabel: "搜尋公文", placeholder: "搜尋編號、主旨或發文機關",
+        el("input", { type: "search", ariaLabel: "搜尋公文", placeholder: "搜尋編號、主旨、機關、單位或日期",
           value: query, oninput: (e) => { query = e.target.value; draw(); const input = $('#list input[type=search]'); input.focus(); input.setSelectionRange(query.length, query.length); } }),
         queueSelect),
       el("h3", { textContent: `收文佇列 ${visible.length}` }), ...visible.map(card),
