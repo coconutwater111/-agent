@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>校園公文整理助手</title>
+<style>
+  :root { --ink:#1f1f1d; --muted:#5c5b55; --line:#d5d3c8; --accent:#1f6fd1; --soft:#e6eff9; --gray:#ededeb; }
+  * { box-sizing:border-box; }
+  body { margin:0; height:100vh; display:flex; flex-direction:column; color:var(--ink); background:#fff;
+         font:16px/1.6 "Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif; }
+  h1 { font-size:1.2rem; margin:0; } h2 { font-size:1.15rem; margin:0; } h3 { font-size:.95rem; margin:0 0 .5rem; }
+  p { margin:0; } .muted { color:var(--muted); font-size:.9rem; }
+  button, select, input { font:inherit; color:inherit; }
+  button { cursor:pointer; background:#fff; border:1px solid var(--line); border-radius:8px; padding:.4rem .9rem; }
+  button.main { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  select, input { border:1px solid var(--line); border-radius:8px; padding:.4rem .6rem; background:#fff; min-width:0; }
+
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:.25rem 1rem;
+           padding:.9rem 1.5rem; border-bottom:1px solid var(--line); }
+  #message { padding:.6rem 1.5rem; background:var(--soft); border-bottom:1px solid var(--line); }
+  #message.error { background:#fbeceb; } #message:empty { display:none; }
+  main { flex:1; min-height:0; display:grid; grid-template-columns:13rem 21rem minmax(0,1fr); }
+  nav, #list { overflow:auto; border-right:1px solid var(--line); padding:1rem; }
+  nav button { display:flex; justify-content:space-between; width:100%; border-color:transparent; margin-bottom:.25rem; }
+  nav button[aria-current=true] { background:var(--gray); font-weight:700; }
+  nav hr { border:0; border-top:1px solid var(--line); margin:.75rem 0; }
+  #tools { display:flex; flex-wrap:wrap; gap:.5rem; margin-bottom:1rem; }
+  .card { display:block; width:100%; text-align:left; padding:.7rem .9rem; margin-bottom:.6rem; }
+  .card[aria-current=true] { background:var(--soft); border-color:var(--accent); }
+  .card strong, .card span { display:block; }
+  #list h3:not(:first-child) { margin-top:1.25rem; }
+
+  #right { display:flex; flex-direction:column; min-height:0; }
+  #doc { flex:1; overflow:auto; padding:1.25rem 1.5rem; }
+  .box { border:1px solid var(--line); border-radius:8px; padding:.9rem 1rem; margin:1rem 0; }
+  .box dl { display:grid; grid-template-columns:auto 1fr; gap:.25rem 1rem; margin:0 0 .75rem; } dd { margin:0; } dt { color:var(--muted); }
+  .row { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; }
+  pre { font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; margin:1rem 0 0; }
+  #ask { border-top:1px solid var(--line); padding:1rem 1.5rem; max-height:55%; display:flex; flex-direction:column; }
+  #ask[hidden] { display:none; }
+  #answers { overflow:auto; }
+  .q { background:var(--gray); border-radius:8px; padding:.4rem .8rem; margin:0 0 .5rem auto; width:fit-content; max-width:85%; }
+  .a { border:1px solid var(--line); border-radius:8px; padding:.7rem .9rem; margin-bottom:.9rem; }
+  .a p { white-space:pre-wrap; } .a .row { margin-top:.6rem; }
+  .steps { font-size:.85rem; color:var(--muted); margin-top:.6rem; } .steps b { font-weight:400; color:#b3261e; }
+  .source { border-color:var(--accent); background:var(--soft); text-align:left; }
+  #ask form { display:flex; gap:.5rem; margin-top:.25rem; } #ask input { flex:1; }
+
+  @media (max-width:900px) {
+    body { height:auto; } main { display:block; }
+    nav, #list { border-right:0; border-bottom:1px solid var(--line); }
+    nav { display:flex; overflow-x:auto; gap:.25rem; } nav button { width:auto; gap:.5rem; white-space:nowrap; margin:0; } nav hr { display:none; }
+    #ask { max-height:none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>校園公文整理助手</h1>
+  <p class="muted">Agent 練習版｜公文是真的，人員是模擬的</p>
+</header>
+<p id="message" role="status"></p>
+<main>
+  <nav aria-label="切換身分"></nav>
+  <section id="list" aria-label="公文清單"></section>
+  <section id="right">
+    <div id="doc"></div>
+    <div id="ask" hidden>
+      <h3>問這些公文</h3>
+      <div id="answers" aria-live="polite"></div>
+      <form><input aria-label="問題" placeholder="例如：什麼時候截止？" required><button class="main">送出</button></form>
+    </div>
+  </section>
+</main>
+<script>
+const CLERK = "文書組長";
+const $ = (s) => document.querySelector(s);
+let docs = [], people = [], person = CLERK, docId = null, busy = false;
+const answers = {};  // 每個人的問答，重新整理就清空
+
+// 一律用文字節點放內容，公文裡就算有 HTML 也不會被執行
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter((c) => c != null && c !== false));
+  return node;
+}
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).catch(() => { throw new Error("連不到後端，請確認 app.py 有啟動"); });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : `發生錯誤 ${res.status}`);
+  return data;
+}
+
+function say(text, error = false) {
+  $("#message").textContent = text;
+  $("#message").className = error ? "error" : "";
+}
+
+// 執行一件要等的事：期間按鈕停用，失敗就顯示原因
+async function run(work) {
+  busy = true; draw();
+  try { await work(); } catch (e) { say(e.message, true); }
+  busy = false; draw();
+}
+
+const update = (doc) => { docs = docs.map((d) => (d.id === doc.id ? doc : d)); };
+const waiting = () => docs.filter((d) => !d.sent_to);
+const received = (name) => docs.filter((d) => d.sent_to === name);
+
+const classify = (list) => run(async () => {
+  for (const [i, d] of list.entries()) {
+    say(`Agent 處理中 ${i + 1}/${list.length}：${d.subject}`);
+    update(await api(`/api/docs/${d.id}/assign`, {}));
+    draw();
+  }
+  say(`完成，共 ${list.length} 份。請看過再傳送。`);
+});
+
+const send = (list) => run(async () => {
+  for (const [id, to] of list) update(await api(`/api/docs/${id}/send`, { to }));
+  say(list.length === 1 ? `已傳給${list[0][1]}` : `已傳送 ${list.length} 份`);
+});
+
+function draw() {
+  const person_button = (name, count) =>
+    el("button", { ariaCurrent: String(name === person), onclick: () => { person = name; docId = null; say(""); draw(); } },
+      el("span", { textContent: name }), el("span", { textContent: count }));
+  $("nav").replaceChildren(person_button(CLERK, `待傳 ${waiting().length}`), el("hr"),
+    ...people.map((p) => person_button(p, received(p).length)));
+
+  const card = (d) =>
+    el("button", { className: "card", ariaCurrent: String(d.id === docId), onclick: () => { docId = d.id; draw(); } },
+      el("strong", { textContent: d.subject }),
+      el("span", { className: "muted", textContent: `${d.issuer}｜${d.date}` }),
+      person === CLERK && el("span", { className: "muted", textContent:
+        d.sent_to ? `已傳給${d.sent_to}` : d.recipient ? `Agent 建議：${d.recipient}` : "還沒處理" }));
+
+  if (person === CLERK) {
+    const todo = waiting().filter((d) => !d.recipient), suggested = waiting().filter((d) => d.recipient);
+    const sent = docs.filter((d) => d.sent_to);
+    $("#list").replaceChildren(
+      el("div", { id: "tools" },
+        el("button", { className: "main", textContent: `Agent 分派 ${todo.length} 份`, disabled: busy || !todo.length, onclick: () => classify(todo) }),
+        el("button", { textContent: `照建議傳送 ${suggested.length} 份`, disabled: busy || !suggested.length,
+          onclick: () => send(suggested.map((d) => [d.id, d.recipient])) })),
+      el("h3", { textContent: `待傳送 ${waiting().length}` }), ...waiting().map(card),
+      el("h3", { textContent: `已傳送 ${sent.length}` }), ...sent.map(card));
+  } else {
+    const mine = received(person);
+    $("#list").replaceChildren(el("h3", { textContent: `我收到的公文 ${mine.length}` }), ...mine.map(card),
+      ...(mine.length ? [] : [el("p", { className: "muted", textContent: "還沒有收到。先切到文書組長傳送公文。" })]));
+  }
+  drawDoc();
+  drawAsk();
+}
+
+function drawDoc() {
+  const d = docs.find((x) => x.id === docId);
+  if (!d) return $("#doc").replaceChildren(el("p", { className: "muted", textContent: "選一份公文來看。" }));
+  let box = null;
+  if (d.recipient || person === CLERK) {
+    const select = el("select", { ariaLabel: "收件人" }, ...people.map((p) => el("option", { textContent: p })));
+    select.value = d.sent_to || d.recipient || people[0];
+    box = el("div", { className: "box" },
+      el("h3", { textContent: "Agent 的建議" }),
+      d.recipient
+        ? el("dl", {}, ...[["建議收件人", d.recipient], ["主題", d.topic], ["處理動作", d.action], ["理由", d.reason]]
+            .flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))
+        : el("p", { className: "muted", textContent: "還沒處理。" }),
+      person === CLERK && el("div", { className: "row" },
+        el("button", { textContent: d.recipient ? "重新判斷" : "Agent 分派", disabled: busy, onclick: () => classify([d]) }),
+        select,
+        el("button", { className: "main", textContent: d.sent_to ? "改傳" : "傳送", disabled: busy, onclick: () => send([[d.id, select.value]]) })),
+      stepsLine(d.steps));
+  }
+  $("#doc").replaceChildren(
+    el("h2", { textContent: d.subject }),
+    el("p", { className: "muted" }, `${d.issuer}　${d.doc_no}　${d.date}　`,
+      el("a", { href: d.url, target: "_blank", rel: "noreferrer", textContent: "開啟原始 PDF" })),
+    ...(box ? [box] : []),
+    el("pre", { textContent: d.text ?? "這份還沒有全文，只有主旨。執行 python get_docs.py 可以下載。" }));
+}
+
+// agent 用過的工具，紅字是被擋下來、它自己修正的步驟
+function stepsLine(steps) {
+  if (!steps.length) return null;
+  const parts = steps.flatMap((s, i) => [i ? " → " : "", el(s.ok ? "span" : "b", { textContent: s.detail ? `${s.label}（${s.detail}）` : s.label })]);
+  return el("p", { className: "steps" }, "Agent 步驟：", ...parts);
+}
+
+function drawAsk() {
+  $("#ask").hidden = person === CLERK || !received(person).length;
+  $("#ask button").disabled = busy;
+  $("#answers").replaceChildren(...(answers[person] ?? []).flatMap(({ question, answer, sources, steps }) => [
+    el("p", { className: "q", textContent: question }),
+    el("div", { className: "a" },
+      el("p", { textContent: answer ?? "Agent 找資料中…" }),
+      answer && el("div", { className: "row" },
+        ...(sources.length
+          ? [el("span", { className: "muted", textContent: "出處文件" }), ...sources.map((id) =>
+              el("button", { className: "source", textContent: docs.find((d) => d.id === id).subject, onclick: () => { docId = id; draw(); } }))]
+          : [el("span", { className: "muted", textContent: "收到的公文裡沒有答案。" })])),
+      stepsLine(steps)),
+  ]));
+  $("#answers").scrollTop = $("#answers").scrollHeight;
+}
+
+$("#ask form").onsubmit = (e) => {
+  e.preventDefault();
+  const input = $("#ask input"), who = person, item = { question: input.value.trim(), answer: null, sources: [], steps: [] };
+  if (!item.question || busy) return;
+  (answers[who] ??= []).push(item);
+  input.value = "";
+  say("");
+  run(async () => {
+    try { Object.assign(item, await api("/api/ask", { person: who, question: item.question })); }
+    catch (err) { answers[who].pop(); input.value = item.question; throw err; }
+  });
+};
+
+api("/api/data").then((data) => { ({ docs, people } = data); draw(); }).catch((e) => say(e.message, true));
+</script>
+</body>
+</html>
