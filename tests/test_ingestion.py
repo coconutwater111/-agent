@@ -2,6 +2,7 @@ import io
 import hashlib
 import json
 import sqlite3
+import threading
 import tempfile
 import time
 import unittest
@@ -113,6 +114,15 @@ class IngestionTests(unittest.TestCase):
     def csrf_headers(self):
         return {"X-CSRF-Token": self.client.cookies.get(auth.CSRF_COOKIE_NAME, "")}
 
+    def wait_for_classification(self, doc_id, timeout=3):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            document = data.get_ingested_document(doc_id)
+            if document["classification_status"] in {"classified", "error", "blocked"}:
+                return document
+            time.sleep(0.01)
+        self.fail(f"classification did not finish for {doc_id}")
+
     def test_additive_migration_preserves_existing_suggestion(self):
         data.DB.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(data.DB)
@@ -195,12 +205,15 @@ class IngestionTests(unittest.TestCase):
                 "/api/ingest", data={"allow_ai": "true"},
                 files=[("files", ("副本.txt", payload, "text/plain"))]
             )
+            imported = first.json()["documents"][0]
+            completed = self.wait_for_classification(imported["id"])
+            repeated = self.client.post(f"/api/docs/{imported['id']}/assign", json={})
 
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(duplicate.status_code, 200, duplicate.text)
-        imported = first.json()["documents"][0]
+        self.assertEqual(repeated.status_code, 409)
         self.assertFalse(imported["duplicate"])
-        self.assertEqual(imported["classification_status"], "classified")
+        self.assertEqual(completed["classification_status"], "classified")
         self.assertTrue(duplicate.json()["documents"][0]["duplicate"])
         self.assertEqual(mocked.call_count, 1)
         self.assertEqual(assignments, [imported["id"]])
@@ -233,7 +246,7 @@ class IngestionTests(unittest.TestCase):
             "uncertainty": "建議仍需覆核。",
             "steps": [],
         }
-        with patch.object(agent, "assign", return_value=fake_result):
+        with patch.object(agent, "assign", return_value=fake_result) as mocked:
             response = self.client.post(
                 "/api/ingest",
                 data={"allow_ai": "true"},
@@ -243,12 +256,16 @@ class IngestionTests(unittest.TestCase):
                     ("files", ("virus.exe", b"not executable", "application/octet-stream")),
                 ],
             )
+            ids = [row["id"] for row in response.json()["documents"] if row.get("id")]
+            completed = [self.wait_for_classification(doc_id) for doc_id in ids]
         self.assertEqual(response.status_code, 200, response.text)
         outcomes = response.json()["documents"]
         self.assertEqual(len(outcomes), 3)
         self.assertTrue(all(outcome.get("id") for outcome in outcomes[:2]))
         self.assertIn("不支援", outcomes[2]["error"])
         self.assertEqual(len([d for d in response.json()["items"] if d.get("original_filename")]), 2)
+        self.assertTrue(all(document["classification_status"] == "classified" for document in completed))
+        self.assertEqual(mocked.call_count, 2)
 
     def test_unreadable_pdf_keeps_original_and_duplicate_is_reported_without_success(self):
         self.authorize("documents:read_all", "documents:ingest")
@@ -287,8 +304,9 @@ class IngestionTests(unittest.TestCase):
                 "/api/ingest", data={"allow_ai": "true"},
                 files=[("files", ("notice-copy.txt", payload, "text/plain"))]
             )
+            completed = self.wait_for_classification(first.json()["documents"][0]["id"])
         self.assertEqual(first.status_code, 200, first.text)
-        self.assertEqual(first.json()["documents"][0]["classification_status"], "error")
+        self.assertEqual(completed["classification_status"], "error")
         self.assertTrue(duplicate.json()["documents"][0]["duplicate"])
         self.assertEqual(mocked.call_count, 1)
         self.assertEqual(
@@ -317,13 +335,12 @@ class IngestionTests(unittest.TestCase):
                 files=[("files", ("retry.txt", payload, "text/plain"))],
             )
             doc_id = imported.json()["documents"][0]["id"]
-            self.assertEqual(
-                imported.json()["documents"][0]["classification_status"], "error"
-            )
+            self.assertEqual(self.wait_for_classification(doc_id)["classification_status"], "error")
             retried = self.client.post(f"/api/docs/{doc_id}/assign", json={})
+            completed = self.wait_for_classification(doc_id)
 
         self.assertEqual(retried.status_code, 200, retried.text)
-        self.assertEqual(retried.json()["classification_status"], "classified")
+        self.assertEqual(completed["classification_status"], "classified")
         self.assertEqual(mocked.call_count, 2)
         self.assertEqual(data.original_path(doc_id).read_bytes(), payload)
         self.assertIsNone(data.get_doc(doc_id)["sent_to"])
@@ -377,11 +394,12 @@ class IngestionTests(unittest.TestCase):
                 f"/api/docs/{document['id']}/classify",
                 json={"reason": "已核實非密件，允許一般 Agent 處理"},
             )
+            completed = self.wait_for_classification(document["id"])
         self.assertEqual(classified.status_code, 200, classified.text)
         mocked.assert_called_once_with(document["id"])
         stored = data.get_ingested_document(document["id"])
         self.assertTrue(stored["ai_processing_allowed"])
-        self.assertEqual(stored["classification_status"], "classified")
+        self.assertEqual(completed["classification_status"], "classified")
         connection = data._connect()
         clearance = connection.execute(
             """select actor, details from audit_events where doc_id = ?
@@ -402,6 +420,120 @@ class IngestionTests(unittest.TestCase):
             data.get_ingested_document(record["doc_id"])["classification_status"], "error"
         )
         self.assertTrue(data.claim_ingested_classification(record["doc_id"]))
+
+    def test_startup_sweep_classifies_only_ready_cleared_pending_documents_once(self):
+        cleared, _ = ingestion.ingest(
+            "cleared.txt", SAMPLE_TEXT.encode("utf-8"), ai_processing_allowed=True
+        )
+        uncleared, _ = ingestion.ingest(
+            "uncleared.txt", (SAMPLE_TEXT + "另一件公文").encode("utf-8")
+        )
+        incomplete, _ = ingestion.ingest(
+            "short.txt", "內容太短".encode("utf-8"), ai_processing_allowed=True
+        )
+        fake_result = {
+            "recipient": "教學組長", "topic": "課程教學", "action": "要辦理",
+            "reason": "依據原文", "evidence": SAMPLE_TEXT[:20],
+            "responsibility_basis": "課業輔導", "uncertainty": "建議人工覆核",
+            "steps": [],
+        }
+        with patch.object(agent, "assign", return_value=fake_result) as mocked:
+            self.assertEqual(app.sweep_pending_classifications(), 1)
+            completed = self.wait_for_classification(cleared["doc_id"])
+            self.assertEqual(app.sweep_pending_classifications(), 0)
+
+        self.assertEqual(completed["classification_status"], "classified")
+        self.assertEqual(
+            data.get_ingested_document(uncleared["doc_id"])["classification_status"],
+            "blocked",
+        )
+        self.assertEqual(
+            data.get_ingested_document(incomplete["doc_id"])["classification_status"],
+            "blocked",
+        )
+        mocked.assert_called_once_with(cleared["doc_id"])
+        connection = data._connect()
+        blocked_events = connection.execute(
+            """select doc_id, details from audit_events where event_type = 'classification_blocked'
+               order by event_id"""
+        ).fetchall()
+        connection.close()
+        self.assertEqual({row["doc_id"] for row in blocked_events},
+                         {uncleared["doc_id"], incomplete["doc_id"]})
+        self.assertTrue(all(row["details"] for row in blocked_events))
+
+    def test_classification_route_returns_while_model_worker_is_blocked(self):
+        self.authorize("documents:read_all", "documents:classify")
+        record, _ = ingestion.ingest(
+            "background.txt", SAMPLE_TEXT.encode("utf-8"), ai_processing_allowed=True
+        )
+        model_started = threading.Event()
+        release_model = threading.Event()
+        request_done = threading.Event()
+        responses = []
+
+        def blocked_assign(_doc_id):
+            model_started.set()
+            if not release_model.wait(5):
+                raise RuntimeError("test model release timed out")
+            return {"steps": []}
+
+        def send_request():
+            try:
+                responses.append(self.client.post(f"/api/docs/{record['doc_id']}/assign", json={}))
+            finally:
+                request_done.set()
+
+        with patch.object(agent, "assign", side_effect=blocked_assign):
+            request_thread = threading.Thread(target=send_request)
+            request_thread.start()
+            try:
+                self.assertTrue(model_started.wait(1))
+                self.assertTrue(request_done.wait(1), "HTTP request waited for the model")
+                self.assertEqual(responses[0].status_code, 200, responses[0].text)
+                self.assertEqual(responses[0].json()["classification_status"], "processing")
+            finally:
+                release_model.set()
+                request_thread.join(2)
+            self.wait_for_classification(record["doc_id"])
+
+    def test_assignment_groups_and_status_polling_are_scoped_and_compact(self):
+        self.authorize("documents:read_all")
+        data.save("D007", recipient="教學組長")
+        data.save("D009", recipient="註冊組長", sent_to="註冊組長")
+        listing = self.client.get("/api/data")
+        self.assertEqual(listing.status_code, 200, listing.text)
+        groups = {item["unit"]: item for item in listing.json()["groups"]}
+        self.assertEqual(groups["教學組長"]["awaiting_count"], 1)
+        self.assertEqual(groups["教學組長"]["confirmed_count"], 0)
+        self.assertEqual(groups["註冊組長"]["awaiting_count"], 0)
+        self.assertEqual(groups["註冊組長"]["confirmed_count"], 1)
+
+        imported, _ = ingestion.ingest("private.txt", SAMPLE_TEXT.encode("utf-8"))
+        status = self.client.get("/api/classification-status")
+        self.assertEqual(status.status_code, 200, status.text)
+        item = next(row for row in status.json()["docs"] if row["id"] == imported["doc_id"])
+        self.assertEqual(item["classification_status"], "pending")
+        self.assertNotIn("text", item)
+        self.assertNotIn(SAMPLE_TEXT, status.text)
+
+    def test_legacy_document_without_ingestion_clearance_cannot_be_sent_to_model(self):
+        self.authorize("documents:read_all", "documents:classify")
+        with patch.object(agent, "assign") as mocked:
+            response = self.client.post("/api/docs/D007/assign", json={})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("授權紀錄", response.json()["detail"])
+        mocked.assert_not_called()
+
+    def test_model_info_does_not_expose_url_credentials_or_query_tokens(self):
+        self.authorize("documents:classify")
+        configured_url = "https://user:secret@example.test/v1?token=private#fragment"
+        with patch.object(agent, "MODEL_URL", configured_url):
+            response = self.client.get("/api/model-info")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["model_url"], "https://example.test/v1")
+        self.assertNotIn("secret", response.text)
+        self.assertNotIn("private", response.text)
 
     def test_ingestion_requires_read_all_and_respects_document_scope_in_response(self):
         app.app.state.auth_provider = _TestProvider(auth.Principal(
@@ -1024,7 +1156,8 @@ class IngestionTests(unittest.TestCase):
                 data={"allow_ai": "true"},
                 files=[("files", ("review.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
             )
-        doc_id = ingested.json()["documents"][0]["id"]
+            doc_id = ingested.json()["documents"][0]["id"]
+            self.wait_for_classification(doc_id)
 
         app.app.state.auth_provider = _TestProvider(auth.Principal(
             subject="no-review-permission",

@@ -583,7 +583,7 @@ def claim_ingested_classification(doc_id: str) -> bool:
                 """update ingested_documents
                    set classification_status = 'processing', classification_detail = ''
                    where doc_id = ? and ingestion_status = 'ready' and ai_processing_allowed = 1
-                   and classification_status in ('pending', 'error', 'classified', 'blocked')""",
+                   and classification_status in ('pending', 'error', 'blocked')""",
                 (doc_id,),
             )
             if cursor.rowcount:
@@ -593,6 +593,59 @@ def claim_ingested_classification(doc_id: str) -> bool:
                 )
                 return True
             return False
+    finally:
+        conn.close()
+
+
+def block_unapproved_pending_classifications() -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute("begin immediate")
+            rows = conn.execute(
+                """select doc_id, ingestion_status, ai_processing_allowed
+                   from ingested_documents
+                   where classification_status = 'pending'
+                     and (ingestion_status != 'ready' or ai_processing_allowed = 0)"""
+            ).fetchall()
+            if not rows:
+                return 0
+            changed = 0
+            for row in rows:
+                reason = (
+                    "等待授權人員確認此完整文件非密件／非限制資料，並同意傳送至設定的 MODEL_URL。"
+                    if row["ingestion_status"] == "ready"
+                    else "文件尚未通過 OCR／完整性檢查；需人工處理後才能送一般 Agent。"
+                )
+                cursor = conn.execute(
+                    """update ingested_documents
+                       set classification_status = 'blocked', classification_detail = ?
+                       where doc_id = ? and classification_status = 'pending'""",
+                    (reason, row["doc_id"]),
+                )
+                if cursor.rowcount:
+                    conn.execute(
+                        """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                           values (?, 'classification_blocked', 'system', ?, ?)""",
+                        (row["doc_id"], reason, now),
+                    )
+                    changed += 1
+            return changed
+    finally:
+        conn.close()
+
+
+def pending_ingested_classification_ids() -> list[str]:
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """select doc_id from ingested_documents
+               where ingestion_status = 'ready' and ai_processing_allowed = 1
+                 and classification_status = 'pending'
+               order by created_at, doc_id"""
+        ).fetchall()
+        return [row["doc_id"] for row in rows]
     finally:
         conn.close()
 

@@ -3,6 +3,9 @@
 啟動：python -m uvicorn app:app --port 8000
 """
 import json
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -15,11 +18,66 @@ import ingestion
 
 app = FastAPI(title="公文 agent 練習版")
 app.state.auth_provider = None
+_CLASSIFICATION_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="classification")
+_LOGGER = logging.getLogger(__name__)
+
+
+def _classify_claimed_document(doc_id: str) -> None:
+    try:
+        result = agent.assign(doc_id)
+        data.save(doc_id, **{
+            **result,
+            "steps": json.dumps(result["steps"], ensure_ascii=False),
+        })
+        data.update_ingested_status(doc_id, classification_status="classified")
+    except agent.AgentError as error:
+        data.update_ingested_status(doc_id, classification_status="error", detail=str(error))
+    except Exception as error:
+        _LOGGER.exception("Unexpected classification failure for %s", doc_id)
+        try:
+            data.update_ingested_status(
+                doc_id, classification_status="error",
+                detail=f"初分程式錯誤：{type(error).__name__}",
+            )
+        except Exception:
+            _LOGGER.exception("Could not save classification failure for %s", doc_id)
+
+
+def schedule_ingested_classification(doc_id: str) -> dict:
+    if not data.claim_ingested_classification(doc_id):
+        raise HTTPException(409, "此公文目前無法初分；請確認完整性檢查及 Agent 處理授權。")
+    try:
+        _CLASSIFICATION_EXECUTOR.submit(_classify_claimed_document, doc_id)
+    except RuntimeError as error:
+        data.update_ingested_status(
+            doc_id, classification_status="error",
+            detail="無法排入背景初分工作。",
+        )
+        raise HTTPException(503, "目前無法排入背景初分工作。") from error
+    return find(doc_id)
+
+
+def sweep_pending_classifications() -> int:
+    data.block_unapproved_pending_classifications()
+    scheduled = 0
+    for doc_id in data.pending_ingested_classification_ids():
+        if data.claim_ingested_classification(doc_id):
+            try:
+                _CLASSIFICATION_EXECUTOR.submit(_classify_claimed_document, doc_id)
+                scheduled += 1
+            except RuntimeError:
+                _LOGGER.exception("Could not schedule pending classification for %s", doc_id)
+                data.update_ingested_status(
+                    doc_id, classification_status="error",
+                    detail="無法排入背景初分工作。",
+                )
+    return scheduled
 
 
 @app.on_event("startup")
 def recover_interrupted_ingestions():
     data.recover_abandoned_classifications()
+    sweep_pending_classifications()
 
 
 class Send(BaseModel):
@@ -84,26 +142,37 @@ def find(doc_id: str) -> dict:
     return doc
 
 
-def classify_ingested_document(doc_id: str) -> dict:
-    if not data.claim_ingested_classification(doc_id):
-        raise HTTPException(409, "此公文目前無法初分；請確認完整性檢查及 Agent 處理授權。")
+def assignment_group_counts(documents: list[dict]) -> list[dict]:
+    groups = {
+        unit: {"unit": unit, "awaiting_count": 0, "confirmed_count": 0}
+        for unit in data.PEOPLE
+    }
+    for document in documents:
+        sent_to = document.get("sent_to")
+        recipient = document.get("recipient")
+        if sent_to in groups:
+            groups[sent_to]["confirmed_count"] += 1
+        elif (
+            recipient in groups
+            and document.get("review_status") not in {"rejected", "confirmed", "reassigned"}
+        ):
+            groups[recipient]["awaiting_count"] += 1
+    return list(groups.values())
+
+
+def safe_model_endpoint() -> str:
     try:
-        result = agent.assign(doc_id)
-        data.save(doc_id, **{
-            **result,
-            "steps": json.dumps(result["steps"], ensure_ascii=False),
-        })
-        data.update_ingested_status(doc_id, classification_status="classified")
-    except agent.AgentError as error:
-        data.update_ingested_status(doc_id, classification_status="error", detail=str(error))
-        raise
-    except Exception as error:
-        data.update_ingested_status(
-            doc_id, classification_status="error",
-            detail=f"初分程式錯誤：{type(error).__name__}",
-        )
-        raise
-    return find(doc_id)
+        parts = urlsplit(agent.MODEL_URL)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "設定的 MODEL_URL"
+    if not parts.scheme or not hostname:
+        return "設定的 MODEL_URL"
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    if port:
+        host = f"{host}:{port}"
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))
 
 
 @app.get("/")
@@ -201,7 +270,33 @@ def add_account(body: AccountCreation, request: Request):
 @app.get("/api/data")
 def load(request: Request):
     principal = auth.require_principal(request)
-    return {"people": list(data.PEOPLE), "docs": auth.visible_documents(principal)}
+    documents = auth.visible_documents(principal)
+    return {
+        "people": list(data.PEOPLE),
+        "docs": documents,
+        "groups": assignment_group_counts(documents),
+    }
+
+
+@app.get("/api/model-info")
+def model_info(request: Request):
+    auth.require_permission(request, "documents:classify")
+    return {"model_url": safe_model_endpoint()}
+
+
+@app.get("/api/classification-status")
+def classification_status(request: Request):
+    principal = auth.require_principal(request)
+    documents = auth.visible_documents(principal)
+    fields = (
+        "id", "recipient", "topic", "action", "reason", "evidence",
+        "responsibility_basis", "uncertainty", "steps", "sent_to",
+        "review_status", "classification_status", "classification_detail",
+    )
+    return {
+        "docs": [{field: document.get(field) for field in fields} for document in documents],
+        "groups": assignment_group_counts(documents),
+    }
 
 
 @app.post("/api/docs/{doc_id}/assign")
@@ -209,18 +304,15 @@ def assign(doc_id: str, request: Request):
     principal, _ = auth.require_document_read(request, doc_id)
     if "documents:classify" not in principal.permissions:
         raise HTTPException(403, "目前身分沒有執行初分的權限。")
-    ingested = data.get_ingested_document(doc_id) is not None
-    if ingested and not data.get_ingested_document(doc_id)["ai_processing_allowed"]:
+    ingested = data.get_ingested_document(doc_id)
+    if ingested is None:
+        raise HTTPException(
+            409,
+            "此既有公文沒有完整性與非限制資料授權紀錄，不能自動送往模型。",
+        )
+    if not ingested["ai_processing_allowed"]:
         raise HTTPException(403, "尚未由人員確認此文件可送一般 Agent 處理。")
-    if ingested:
-        return classify_ingested_document(doc_id)
-    else:
-        result = agent.assign(doc_id)
-        data.save(doc_id, **{
-            **result,
-            "steps": json.dumps(result["steps"], ensure_ascii=False),
-        })
-        return find(doc_id)
+    return schedule_ingested_classification(doc_id)
 
 
 @app.post("/api/docs/{doc_id}/classify")
@@ -236,10 +328,7 @@ def classify_after_clearance(doc_id: str, body: AIProcessingClearance, request: 
             data.clear_ingested_for_ai(doc_id, actor=principal.subject, reason=body.reason)
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
-    try:
-        return classify_ingested_document(doc_id)
-    except agent.AgentError as error:
-        raise error
+    return schedule_ingested_classification(doc_id)
 
 
 @app.post("/api/ingest")
@@ -273,27 +362,8 @@ def ingest_files(
                 clearance_actor=principal.subject if allow_ai else "",
             )
             document = data.get_ingested_document(document["doc_id"])
-            classification_error = ""
-            if (created and document["ingestion_status"] == "ready" and document["ai_processing_allowed"]
-                    and data.claim_ingested_classification(document["doc_id"])):
-                try:
-                    result = agent.assign(document["doc_id"])
-                    data.save(document["doc_id"], **{
-                        **result,
-                        "steps": json.dumps(result["steps"], ensure_ascii=False),
-                    })
-                    data.update_ingested_status(document["doc_id"], classification_status="classified")
-                except agent.AgentError as error:
-                    classification_error = str(error)
-                    data.update_ingested_status(
-                        document["doc_id"], classification_status="error", detail=classification_error
-                    )
-                except Exception as error:
-                    data.update_ingested_status(
-                        document["doc_id"], classification_status="error",
-                        detail=f"初分程式錯誤：{type(error).__name__}",
-                    )
-                    raise
+            if created and document["ingestion_status"] == "ready" and document["ai_processing_allowed"]:
+                schedule_ingested_classification(document["doc_id"])
             elif created:
                 data.update_ingested_status(
                     document["doc_id"], classification_status="blocked",
@@ -308,13 +378,18 @@ def ingest_files(
                 "ingestion_status": document["ingestion_status"],
                 "status_detail": document["status_detail"],
                 "classification_status": data.get_ingested_document(document["doc_id"])["classification_status"],
-                "classification_detail": classification_error,
+                "classification_detail": data.get_ingested_document(document["doc_id"])["classification_detail"],
             })
         except ValueError as error:
             outcomes.append({"filename": upload.filename, "error": str(error)})
         finally:
             upload.file.close()
-    return {"documents": outcomes, "items": auth.visible_documents(principal)}
+    items = auth.visible_documents(principal)
+    return {
+        "documents": outcomes,
+        "items": items,
+        "groups": assignment_group_counts(items),
+    }
 
 
 @app.get("/api/ingested/{doc_id}/original")

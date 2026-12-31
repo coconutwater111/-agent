@@ -39,6 +39,7 @@
   #upload-input { display:none; }
   #review-reason { width:100%; min-height:4rem; margin:.5rem 0; }
   #allow-ai-note { max-width:32rem; font-size:.8rem; }
+  .processing-warning { max-width:40rem; }
   .scan-dialog { position:fixed; inset:0; z-index:5; display:grid; place-items:center; padding:1rem; background:#0008; }
   .scan-dialog[hidden] { display:none; }
   .scan-sheet { width:min(58rem,100%); max-height:92vh; overflow:auto; background:#fff; border-radius:12px; padding:1rem; }
@@ -119,7 +120,8 @@
 <script>
 const CLERK = "文書組長";
 const $ = (s) => document.querySelector(s);
-let docs = [], people = [], person = CLERK, docId = null, busy = false, query = "", queueFilter = "all";
+let docs = [], people = [], groups = [], person = CLERK, docId = null, selectedUnit = null;
+let busy = false, query = "", queueFilter = "all", modelUrl = "", statusTimer = null, statusRequest = false;
 let currentUser = null, askPerson = null;
 const answers = {};  // 每個人的問答，重新整理就清空
 
@@ -161,7 +163,9 @@ function clearAccountView() {
   currentUser = null;
   docs = [];
   people = [];
+  groups = [];
   person = CLERK;
+  selectedUnit = null;
   docId = null;
   for (const key of Object.keys(answers)) delete answers[key];
 }
@@ -205,18 +209,24 @@ async function initializeApp() {
     currentUser = status.authenticated ? status : null;
     drawAuthControls();
     if (currentUser) {
-      ({ docs, people } = await api("/api/data"));
+      ({ docs, people, groups } = await api("/api/data"));
       person = currentUser.role === "teacher" ? currentUser.person : CLERK;
+      selectedUnit = null;
+      modelUrl = currentUser.role === "teacher" ? "" : (await api("/api/model-info")).model_url;
       if (!people.includes(askPerson)) askPerson = people[0] ?? null;
       say("");
     } else {
       docs = [];
       people = [];
+      groups = [];
+      selectedUnit = null;
+      modelUrl = "";
       person = CLERK;
       docId = null;
       say("");
     }
     draw();
+    startStatusPolling();
   } catch (error) {
     say(error.message, true);
   }
@@ -244,7 +254,31 @@ async function run(work) {
 const update = (doc) => { docs = docs.map((d) => (d.id === doc.id ? doc : d)); };
 const waiting = () => docs.filter((d) => !d.sent_to);
 const received = (name) => docs.filter((d) => d.sent_to === name);
-const readyForAssignment = (d) => !d.ingestion_status || d.ingestion_status === "ready";
+
+function selectUnit(unit) {
+  selectedUnit = unit;
+  docId = null;
+  draw();
+}
+
+function startStatusPolling() {
+  if (statusTimer) return;
+  statusTimer = window.setInterval(async () => {
+    if (!currentUser || busy || statusRequest || document.hidden) return;
+    statusRequest = true;
+    try {
+      const latest = await api("/api/classification-status");
+      const byId = new Map(latest.docs.map((d) => [d.id, d]));
+      docs = docs.map((d) => ({ ...d, ...(byId.get(d.id) ?? {}) }));
+      groups = latest.groups;
+      draw();
+    } catch (error) {
+      if (currentUser) say(error.message, true);
+    } finally {
+      statusRequest = false;
+    }
+  }, 3000);
+}
 
 async function uploadFiles(files) {
   if (!files.length || busy) return false;
@@ -259,6 +293,7 @@ async function uploadFiles(files) {
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.detail || `匯入失敗 ${response.status}`);
     docs = result.items;
+    groups = result.groups;
     draw();
     accepted = result.documents.some((item) => item.id);
     const summary = result.documents.map((item) => item.error
@@ -553,13 +588,9 @@ function setupScanEditor() {
   });
 }
 
-const classify = (list) => run(async () => {
-  for (const [i, d] of list.entries()) {
-    say(`Agent 處理中 ${i + 1}/${list.length}：${d.subject}`);
-    update(await api(`/api/docs/${d.id}/assign`, {}));
-    draw();
-  }
-  say(`完成，共 ${list.length} 份。請看過再傳送。`);
+const retryClassification = (d) => run(async () => {
+  update(await api(`/api/docs/${d.id}/assign`, {}));
+  say("已重新排入背景初分；可在狀態更新後檢視建議。");
 });
 
 function reviewDocument(d, decision) {
@@ -587,7 +618,7 @@ function classifyAfterClearance(d) {
   if (!reason) return say("請說明為何確認此文件可送一般 Agent 處理", true);
   return run(async () => {
     update(await api(`/api/docs/${d.id}/classify`, { reason }));
-    say("已完成授權後初分");
+    say("已授權並排入背景初分；可在狀態更新後檢視建議。");
   });
 }
 
@@ -596,7 +627,17 @@ function draw() {
   $("nav").replaceChildren(!currentUser
     ? el("p", { className: "muted", textContent: "登入後依帳號權限檢視公文。" })
     : isStaff
-      ? el("p", { className: "muted", textContent: `${currentUser.role === "admin" ? "管理員" : "文書人員"}｜待傳 ${waiting().length}` })
+      ? el("div", {},
+        el("p", { className: "muted", textContent: `${currentUser.role === "admin" ? "管理員" : "文書人員"}｜待處理 ${waiting().length}` }),
+        el("hr"),
+        el("button", { type: "button", ariaCurrent: String(selectedUnit === null),
+          onclick: () => selectUnit(null) }, "全部公文", el("span", { textContent: String(docs.length) })),
+        ...groups.map((group) => el("button", { type: "button",
+          ariaCurrent: String(selectedUnit === group.unit),
+          onclick: () => selectUnit(group.unit) },
+          el("span", { textContent: group.unit }),
+          el("span", { className: "muted",
+              textContent: `待確認 ${group.awaiting_count}｜已確認 ${group.confirmed_count}` }))))
       : el("p", { className: "muted", textContent: `${person}｜已收 ${received(person).length}` }));
 
   if (!currentUser) {
@@ -614,9 +655,10 @@ function draw() {
         d.sent_to ? `已傳給${d.sent_to}` :
           d.ingestion_status === "needs_ocr" ? "待 OCR" :
           d.ingestion_status === "incomplete" ? "資料不完整，需檢查" :
-          d.classification_status === "processing" ? "Agent 處理中" :
+          d.classification_status === "processing" ? "排隊／初分中" :
           d.classification_status === "blocked" ? "需人工處理" :
           d.classification_status === "error" ? "初分失敗，可重試" :
+          d.classification_status === "pending" ? "待初分" :
           d.recipient ? `Agent 建議：${d.recipient}` : "還沒處理" }));
 
   if (isStaff) {
@@ -633,10 +675,10 @@ function draw() {
         (queueFilter === "sent" && d.sent_to);
       return filterMatch && text.includes(query.toLocaleLowerCase());
     };
-    const visible = docs.filter(matches).filter((d) => !d.sent_to);
-    const todo = waiting().filter((d) => !d.recipient && readyForAssignment(d)
-      && d.classification_status !== "processing" && (!d.ingestion_status || d.ai_processing_allowed));
-    const sent = docs.filter((d) => d.sent_to).filter(matches);
+    const inSelectedUnit = (d) => selectedUnit === null ||
+      d.sent_to === selectedUnit || (!d.sent_to && d.recipient === selectedUnit);
+    const visible = docs.filter(matches).filter((d) => !d.sent_to && inSelectedUnit(d));
+    const sent = docs.filter((d) => d.sent_to).filter(matches).filter(inSelectedUnit);
     const queueSelect = el("select", { ariaLabel: "篩選收文狀態",
       onchange: (e) => { queueFilter = e.target.value; draw(); } },
       ...[["all", "所有收文"], ["awaiting", "待處理"], ["suggested", "有初分建議"], ["processing", "Agent 處理中"], ["failed", "初分失敗"], ["needs_ocr", "待 OCR"], ["incomplete", "不完整"], ["human", "需人工處理"], ["sent", "已傳送"]]
@@ -644,18 +686,20 @@ function draw() {
     queueSelect.value = queueFilter;
     $("#list").replaceChildren(
       ...(isStaff ? [el("div", { id: "tools" },
-        el("button", { className: "main", textContent: `Agent 分派 ${todo.length} 份`, disabled: busy || !todo.length, onclick: () => classify(todo) }),
         el("button", { textContent: "掃描／整理多頁", disabled: busy, onclick: openScanEditor }),
         el("label", { id: "dropzone", textContent: "匯入／拖曳公文" },
           el("input", { id: "upload-input", type: "file", multiple: true,
             accept: ".pdf,.docx,.txt,.png,.jpg,.jpeg,.tif,.tiff" })),
         el("label", {}, el("input", { id: "allow-ai", type: "checkbox" }),
           el("span", { id: "allow-ai-note",
-            textContent: "我已確認本批每份文件均非密件／非限制資料，並可送一般 Agent 初分（需授權角色；未勾選則只登錄、不送模型）" })))] : []),
+            textContent: `我已確認本批每份文件均非密件／非限制資料；完整文字會自動傳送至 ${modelUrl || "設定的 MODEL_URL"} 初分。未勾選則只登錄，不送模型。` })),
+        el("p", { className: "muted processing-warning",
+          textContent: "模型服務會接收文件全文。確認 MODEL_URL 指向信任的服務；不完整、待 OCR 或未勾選文件不會自動送出。" }))] : []),
       el("div", { id: "queue-filters" },
         el("input", { type: "search", ariaLabel: "搜尋公文", placeholder: "搜尋編號、主旨、機關、單位或日期",
           value: query, oninput: (e) => { query = e.target.value; draw(); const input = $('#list input[type=search]'); input.focus(); input.setSelectionRange(query.length, query.length); } }),
         queueSelect),
+      selectedUnit && el("h3", { textContent: `${selectedUnit}｜待確認 ${visible.length}｜已確認 ${sent.length}` }),
       el("h3", { textContent: `收文佇列 ${visible.length}` }), ...visible.map(card),
       el("h3", { textContent: `已傳送 ${sent.length}` }), ...sent.map(card));
     setupDropzone();
@@ -671,8 +715,26 @@ function draw() {
 function drawDoc() {
   const isStaff = currentUser && currentUser.role !== "teacher";
   const d = docs.find((x) => x.id === docId);
-  if (!d) return $("#doc").replaceChildren(el("p", { className: "muted",
-    textContent: currentUser ? "選一份公文來看。" : "登入後可查看公文。" }));
+  if (!d) {
+    if (isStaff) {
+      const selected = groups.find((group) => group.unit === selectedUnit);
+      return $("#doc").replaceChildren(
+        el("h2", { textContent: selected ? `${selected.unit}｜公文分組` : "各單位公文分組" }),
+        el("p", { className: "muted", textContent:
+          "先選擇單位查看文件清單，再點選文件檢視原始檔、OCR 與初分依據。" }),
+        ...groups.map((group) => el("button", {
+          className: "card",
+          ariaCurrent: String(group.unit === selectedUnit),
+          onclick: () => selectUnit(group.unit),
+        },
+        el("strong", { textContent: group.unit }),
+        el("span", { className: "muted",
+          textContent: `待確認 ${group.awaiting_count}｜已確認 ${group.confirmed_count}` }))),
+      );
+    }
+    return $("#doc").replaceChildren(el("p", { className: "muted",
+      textContent: currentUser ? "選一份公文來看。" : "登入後可查看公文。" }));
+  }
   let box = null;
   if (d.recipient || isStaff) {
     const select = el("select", { id: "review-recipient", ariaLabel: "覆核後收件單位" },
@@ -690,8 +752,12 @@ function drawDoc() {
               onclick: () => classifyAfterClearance(d) })
           : d.ingestion_status !== "ready" && d.ingestion_status
             ? el("span", { className: "muted", textContent: "需先完成 OCR／完整性處理，不能送 Agent" })
-            : el("button", { textContent: d.recipient ? "重新判斷" : "Agent 分派", disabled: busy,
-              onclick: () => classify([d]) }),
+            : d.classification_status === "error"
+              ? el("button", { textContent: "重試初分", disabled: busy, onclick: () => retryClassification(d) })
+              : el("span", { className: "muted",
+                  textContent: d.classification_status === "processing" ? "已排入背景初分" :
+                    d.classification_status === "pending" ? "等待背景初分" :
+                      d.classification_status === "classified" ? "初分完成，等待人工覆核" : "無可執行的初分工作" }),
         select,
         el("button", { textContent: "採納建議", disabled: busy || !d.recipient,
           onclick: () => reviewDocument(d, "confirm") }),
