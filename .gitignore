@@ -3,4 +3,5 @@ __pycache__/
 demo.db
 pdf/
 texts/
+uploads/
 golden/結果.csv

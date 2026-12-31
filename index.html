@@ -32,6 +32,10 @@
   .card[aria-current=true] { background:var(--soft); border-color:var(--accent); }
   .card strong, .card span { display:block; }
   #list h3:not(:first-child) { margin-top:1.25rem; }
+  #queue-filters { display:flex; flex-wrap:wrap; gap:.5rem; margin:.5rem 0 1rem; }
+  #dropzone { border:1px dashed var(--muted); border-radius:8px; padding:.45rem .7rem; }
+  #dropzone.dragging { background:var(--soft); border-color:var(--accent); }
+  #upload-input { display:none; }
 
   #right { display:flex; flex-direction:column; min-height:0; }
   #doc { flex:1; overflow:auto; padding:1.25rem 1.5rem; }
@@ -78,7 +82,7 @@
 <script>
 const CLERK = "文書組長";
 const $ = (s) => document.querySelector(s);
-let docs = [], people = [], person = CLERK, docId = null, busy = false;
+let docs = [], people = [], person = CLERK, docId = null, busy = false, query = "", queueFilter = "all";
 const answers = {};  // 每個人的問答，重新整理就清空
 
 // 一律用文字節點放內容，公文裡就算有 HTML 也不會被執行
@@ -112,6 +116,36 @@ async function run(work) {
 const update = (doc) => { docs = docs.map((d) => (d.id === doc.id ? doc : d)); };
 const waiting = () => docs.filter((d) => !d.sent_to);
 const received = (name) => docs.filter((d) => d.sent_to === name);
+const readyForAssignment = (d) => !d.ingestion_status || d.ingestion_status === "ready";
+
+async function uploadFiles(files) {
+  if (!files.length || busy) return;
+  await run(async () => {
+    const body = new FormData();
+    for (const file of files) body.append("files", file);
+    const response = await fetch("/api/ingest", { method: "POST", body });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.detail || `匯入失敗 ${response.status}`);
+    docs = result.items;
+    draw();
+    const summary = result.documents.map((item) => item.error
+      ? `${item.filename}：${item.error}`
+      : `${item.id}${item.duplicate ? "（重複，未重新初分）" : `（${item.ingestion_status}／${item.classification_status}）`}`);
+    say(`匯入結果：${summary.join("；")}`);
+  });
+}
+
+function setupDropzone() {
+  const zone = $("#dropzone"), input = $("#upload-input");
+  input.onchange = () => uploadFiles([...input.files]);
+  for (const event of ["dragenter", "dragover"]) zone.addEventListener(event, (e) => {
+    e.preventDefault(); zone.classList.add("dragging");
+  });
+  for (const event of ["dragleave", "drop"]) zone.addEventListener(event, (e) => {
+    e.preventDefault(); zone.classList.remove("dragging");
+  });
+  zone.addEventListener("drop", (e) => uploadFiles([...e.dataTransfer.files]));
+}
 
 const classify = (list) => run(async () => {
   for (const [i, d] of list.entries()) {
@@ -139,18 +173,47 @@ function draw() {
       el("strong", { textContent: d.subject }),
       el("span", { className: "muted", textContent: `${d.issuer}｜${d.date}` }),
       person === CLERK && el("span", { className: "muted", textContent:
-        d.sent_to ? `已傳給${d.sent_to}` : d.recipient ? `Agent 建議：${d.recipient}` : "還沒處理" }));
+        d.sent_to ? `已傳給${d.sent_to}` :
+          d.ingestion_status === "needs_ocr" ? "待 OCR" :
+          d.ingestion_status === "incomplete" ? "資料不完整，需檢查" :
+          d.classification_status === "error" ? "初分失敗，可重試" :
+          d.recipient ? `Agent 建議：${d.recipient}` : "還沒處理" }));
 
   if (person === CLERK) {
-    const todo = waiting().filter((d) => !d.recipient), suggested = waiting().filter((d) => d.recipient);
-    const sent = docs.filter((d) => d.sent_to);
+    const matches = (d) => {
+      const text = `${d.id} ${d.subject} ${d.issuer} ${d.original_filename ?? ""}`.toLocaleLowerCase();
+      const filterMatch = queueFilter === "all" ||
+        (queueFilter === "awaiting" && !d.sent_to) ||
+        (queueFilter === "suggested" && !d.sent_to && d.recipient) ||
+        (queueFilter === "needs_ocr" && d.ingestion_status === "needs_ocr") ||
+        (queueFilter === "incomplete" && d.ingestion_status === "incomplete") ||
+        (queueFilter === "sent" && d.sent_to);
+      return filterMatch && text.includes(query.toLocaleLowerCase());
+    };
+    const visible = docs.filter(matches).filter((d) => !d.sent_to);
+    const todo = waiting().filter((d) => !d.recipient && readyForAssignment(d) && d.classification_status !== "processing");
+    const suggested = waiting().filter((d) => d.recipient && !d.ingestion_status);
+    const sent = docs.filter((d) => d.sent_to).filter(matches);
+    const queueSelect = el("select", { ariaLabel: "篩選收文狀態",
+      onchange: (e) => { queueFilter = e.target.value; draw(); } },
+      ...[["all", "所有收文"], ["awaiting", "待處理"], ["suggested", "有初分建議"], ["needs_ocr", "待 OCR"], ["incomplete", "不完整"], ["sent", "已傳送"]]
+        .map(([value, label]) => el("option", { value, textContent: label })));
+    queueSelect.value = queueFilter;
     $("#list").replaceChildren(
       el("div", { id: "tools" },
         el("button", { className: "main", textContent: `Agent 分派 ${todo.length} 份`, disabled: busy || !todo.length, onclick: () => classify(todo) }),
         el("button", { textContent: `照建議傳送 ${suggested.length} 份`, disabled: busy || !suggested.length,
-          onclick: () => send(suggested.map((d) => [d.id, d.recipient])) })),
-      el("h3", { textContent: `待傳送 ${waiting().length}` }), ...waiting().map(card),
+          onclick: () => send(suggested.map((d) => [d.id, d.recipient])) }),
+        el("label", { id: "dropzone", textContent: "匯入／拖曳公文" },
+          el("input", { id: "upload-input", type: "file", multiple: true,
+            accept: ".pdf,.docx,.txt,.png,.jpg,.jpeg,.tif,.tiff" }))),
+      el("div", { id: "queue-filters" },
+        el("input", { type: "search", ariaLabel: "搜尋公文", placeholder: "搜尋編號、主旨或發文機關",
+          value: query, oninput: (e) => { query = e.target.value; draw(); const input = $('#list input[type=search]'); input.focus(); input.setSelectionRange(query.length, query.length); } }),
+        queueSelect),
+      el("h3", { textContent: `收文佇列 ${visible.length}` }), ...visible.map(card),
       el("h3", { textContent: `已傳送 ${sent.length}` }), ...sent.map(card));
+    setupDropzone();
   } else {
     const mine = received(person);
     $("#list").replaceChildren(el("h3", { textContent: `我收到的公文 ${mine.length}` }), ...mine.map(card),
@@ -175,15 +238,21 @@ function drawDoc() {
         : el("p", { className: "muted", textContent: "還沒處理。" }),
       person === CLERK && el("div", { className: "row" },
         el("button", { textContent: d.recipient ? "重新判斷" : "Agent 分派", disabled: busy, onclick: () => classify([d]) }),
-        select,
-        el("button", { className: "main", textContent: d.sent_to ? "改傳" : "傳送", disabled: busy, onclick: () => send([[d.id, select.value]]) })),
+        !d.ingestion_status && select,
+        !d.ingestion_status && el("button", { className: "main", textContent: d.sent_to ? "改傳" : "傳送", disabled: busy, onclick: () => send([[d.id, select.value]]) }),
+        d.ingestion_status && el("span", { className: "muted", textContent: "Agent 初分僅供參考；正式確認／改派需登入授權，本版本尚未提供，故不開放傳送。" })),
       stepsLine(d.steps));
   }
   $("#doc").replaceChildren(
     el("h2", { textContent: d.subject }),
     el("p", { className: "muted" }, `${d.issuer}　${d.doc_no}　${d.date}　`,
-      el("a", { href: d.url, target: "_blank", rel: "noreferrer", textContent: "開啟原始 PDF" })),
+      el("a", { href: d.url, target: "_blank", rel: "noreferrer", textContent: d.original_filename ? "下載原始檔" : "開啟原始 PDF" })),
+    d.ingestion_status && el("p", { className: "muted" },
+      `收文狀態：${d.ingestion_status}；初分狀態：${d.classification_status}；${d.status_detail || d.classification_detail || ""}`),
     ...(box ? [box] : []),
+    d.evidence && el("p", {}, el("strong", { textContent: "原文依據：" }), d.evidence),
+    d.responsibility_basis && el("p", {}, el("strong", { textContent: "職掌依據：" }), d.responsibility_basis),
+    d.uncertainty && el("p", {}, el("strong", { textContent: "不確定性／例外：" }), d.uncertainty),
     el("pre", { textContent: d.text ?? "這份還沒有全文，只有主旨。執行 python get_docs.py 可以下載。" }));
 }
 
