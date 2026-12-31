@@ -1278,6 +1278,89 @@ class IngestionTests(unittest.TestCase):
                          ["確認 AI 建議", "依權責改派", "拒絕不適用的建議"])
         self.assertTrue(all(row["created_at"] for row in events))
 
+    def test_local_roles_gate_review_routes_and_keep_suggestions_unconfirmed(self):
+        record, _ = ingestion.ingest("unassigned.txt", SAMPLE_TEXT.encode("utf-8"))
+        doc_id = record["doc_id"]
+        data.update_ingested_status(doc_id, classification_status="classified")
+        data.save(
+            doc_id,
+            recipient="教學組長",
+            topic="課程教學",
+            action="要辦理",
+            reason="依建議內容及職掌初分",
+            evidence=SAMPLE_TEXT[:20],
+            responsibility_basis="課業輔導",
+            uncertainty="需人工覆核",
+        )
+
+        suggestion = data.get_doc(doc_id)
+        self.assertEqual(suggestion["recipient"], "教學組長")
+        self.assertIsNone(suggestion["sent_to"])
+        self.assertEqual(suggestion["review_status"], "pending")
+
+        unauthenticated_original = self.client.get(
+            f"/api/ingested/{doc_id}/original"
+        )
+        unauthenticated_review = self.client.post(
+            f"/api/docs/{doc_id}/review",
+            json={"decision": "confirm", "recipient": "教學組長", "reason": "確認"},
+        )
+        self.assertEqual(unauthenticated_original.status_code, 401)
+        self.assertEqual(unauthenticated_review.status_code, 401)
+        self.assertNotIn(SAMPLE_TEXT, unauthenticated_original.text)
+        self.assertNotIn(SAMPLE_TEXT, unauthenticated_review.text)
+
+        auth.create_account(
+            "teacher-reader", "test-teacher-reader-secret", "teacher",
+            "註冊組長", created_by="test-setup",
+        )
+        auth.create_account(
+            "review-clerk", "test-review-clerk-secret", "clerk",
+            created_by="test-setup",
+        )
+        self.login_account("teacher-reader", "test-teacher-reader-secret")
+        out_of_scope_original = self.client.get(
+            f"/api/ingested/{doc_id}/original"
+        )
+        forbidden_review = self.client.post(
+            f"/api/docs/{doc_id}/review",
+            headers=self.csrf_headers(),
+            json={"decision": "confirm", "recipient": "教學組長", "reason": "確認"},
+        )
+        self.assertEqual(out_of_scope_original.status_code, 404)
+        self.assertEqual(forbidden_review.status_code, 403)
+        self.assertNotIn(SAMPLE_TEXT, out_of_scope_original.text)
+        self.assertNotIn(SAMPLE_TEXT, forbidden_review.text)
+        self.assertIsNone(data.get_doc(doc_id)["sent_to"])
+
+        self.client.post("/api/auth/logout", headers=self.csrf_headers())
+        self.login_account("review-clerk", "test-review-clerk-secret")
+        csrf = self.csrf_headers()
+        missing_csrf = self.client.post(
+            f"/api/docs/{doc_id}/review",
+            json={"decision": "confirm", "recipient": "教學組長", "reason": "確認"},
+        )
+        self.assertEqual(missing_csrf.status_code, 403)
+        self.assertIsNone(data.get_doc(doc_id)["sent_to"])
+
+        confirmed = self.client.post(
+            f"/api/docs/{doc_id}/review",
+            headers=csrf,
+            json={"decision": "confirm", "recipient": "教學組長", "reason": "承辦權責確認"},
+        )
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+        final = data.get_doc(doc_id)
+        self.assertEqual(final["sent_to"], "教學組長")
+        self.assertEqual(final["review_status"], "confirmed")
+        self.assertEqual(data.original_path(doc_id).read_bytes(), SAMPLE_TEXT.encode("utf-8"))
+        connection = data._connect()
+        event = connection.execute(
+            "select actor, decision from review_events where doc_id = ?", (doc_id,)
+        ).fetchone()
+        connection.close()
+        self.assertEqual(event["actor"], "review-clerk")
+        self.assertEqual(event["decision"], "confirm")
+
     def test_legacy_send_endpoint_cannot_bypass_review_audit(self):
         data.save("D007", recipient="教學組長", topic="課程教學", action="要辦理", reason="建議")
         self.authorize("documents:review", document_ids=frozenset({"D007"}))
