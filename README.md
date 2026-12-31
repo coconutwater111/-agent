@@ -44,6 +44,8 @@
 
 此 bootstrap 僅在尚無管理員時成功，密碼至少 12 個字元並以 Argon2id 雜湊保存。管理員可用 `.\.venv\Scripts\python manage_accounts.py create-account` 互動式建立文書人員或綁定收件人的 teacher 帳號；也可經已登入且具 `accounts:manage` 權限的 `/api/auth/accounts` 管理帳號。帳號資料及 server-side session 由 SQLite additive migration 新增，不會刪除或重建既有資料。登入失敗訊息一致；每個來源 IP 與帳號每 15 分鐘最多 5 次失敗。Session cookie 為 Secure、HttpOnly、SameSite=Strict，8 小時到期；登出會撤銷伺服器端 session。寫入請求需同源登入及 CSRF token。
 
+若要重設既有帳號密碼，請在 WSL 的 repository 根目錄執行 `./.venv/bin/python manage_accounts.py reset-password`（或使用該環境的 Python 執行 `python manage_accounts.py reset-password`）。CLI 會先詢問帳號，再以隱藏輸入要求新密碼及確認；密碼不可放在命令列。成功時會原子更新 Argon2id hash、撤銷該帳號的所有有效 session，並新增不含密碼或 hash 的 `auth_audit_events` 紀錄。帳號不存在時不會詢問密碼或修改資料；若尚未建立第一位管理員，請先執行 `python manage_accounts.py bootstrap-admin`。
+
 角色權限由伺服器從資料庫帳號決定：`admin` 可讀取全部公文、初分、匯入、覆核、對選定收件單位的收文提問及管理帳號；`clerk` 可讀取全部公文、初分、匯入及覆核；`teacher` 只能讀取綁定收件人已收到的公文並對自己的收文提問。teacher 的收件人身分不從請求本文決定。Agent 初分只是建議；確認、拒絕或改派仍需具 `documents:review` 權限、填寫理由，並寫入追加式覆核紀錄。本機帳號只代表此應用程式的管理員指派，不能代替學校正式身分驗證及角色對照。
 
 單位職掌目前取自 `data.PEOPLE` 靜態設定，沒有生效日期或版本管理；建議會附該設定與原文的逐字依據，但不能代表已核實的現行正式職掌。稽核表記錄收件、人工核准送 AI、初分狀態、完整性檢視及覆核操作；畫面功能不代表目前已有正式登入或角色授權。

@@ -8,7 +8,7 @@ import data
 
 
 def _read_new_password() -> str:
-    password = getpass.getpass("新帳號密碼（至少 12 個字元）：")
+    password = getpass.getpass("新密碼（至少 12 個字元）：")
     confirmation = getpass.getpass("再次輸入密碼：")
     if password != confirmation:
         raise ValueError("兩次輸入的密碼不一致。")
@@ -50,6 +50,22 @@ def create_account_interactive() -> dict:
     )
 
 
+def reset_password_interactive() -> dict:
+    username = auth.normalize_username(input("要重設密碼的帳號："))
+    account = data.get_account(username)
+    if account is None:
+        raise ValueError(
+            "找不到該帳號。若尚未建立第一位管理員，請先執行 "
+            "`python manage_accounts.py bootstrap-admin`；其他帳號需先由管理員建立。"
+        )
+    password = _read_new_password()
+    return data.reset_account_password(
+        account_id=account["account_id"],
+        password_hash=auth.hash_password(password),
+        actor="local-cli",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args == ["bootstrap-admin"]:
@@ -58,18 +74,27 @@ def main(argv: list[str] | None = None) -> int:
     elif args == ["create-account"]:
         operation = create_account_interactive
         success = "帳號已建立。"
+    elif args == ["reset-password"]:
+        operation = reset_password_interactive
+        success = None
     else:
         print(
-            "用法：python manage_accounts.py {bootstrap-admin|create-account}",
+            "用法：python manage_accounts.py {bootstrap-admin|create-account|reset-password}",
             file=sys.stderr,
         )
         return 2
     try:
-        operation()
+        result = operation()
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
-    print(success)
+    if args == ["reset-password"]:
+        print(
+            f"已重設帳號 {result['username']} 的密碼，"
+            f"並撤銷 {result['sessions_revoked']} 個現存 session。"
+        )
+    else:
+        print(success)
     return 0
 
 

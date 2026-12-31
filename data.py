@@ -171,6 +171,18 @@ def _ensure_schema():
                 window_started_at integer not null,
                 failures integer not null
             )""")
+            conn.execute("""create table if not exists auth_audit_events (
+                audit_id integer primary key,
+                account_id text not null,
+                username text not null,
+                event_type text not null,
+                actor text not null,
+                details text not null,
+                created_at text not null
+            )""")
+            conn.execute(
+                "create index if not exists auth_audit_events_account_id on auth_audit_events(account_id, audit_id)"
+            )
             conn.commit()
             _SCHEMA_READY.add(database)
         except Exception:
@@ -349,6 +361,51 @@ def revoke_auth_session(session_hash: str, now: int) -> None:
                    where session_hash = ? and revoked_at is null""",
                 (now, session_hash),
             )
+    finally:
+        conn.close()
+
+
+def reset_account_password(
+    *, account_id: str, password_hash: str, actor: str
+) -> dict:
+    now = datetime.now(timezone.utc)
+    created_at = now.isoformat()
+    revoked_at = int(now.timestamp())
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        account = conn.execute(
+            "select account_id, username from auth_accounts where account_id = ?",
+            (account_id,),
+        ).fetchone()
+        if account is None:
+            raise ValueError("找不到帳號；若尚未建立第一位管理員，請先執行 bootstrap-admin。")
+        conn.execute(
+            "update auth_accounts set password_hash = ? where account_id = ?",
+            (password_hash, account_id),
+        )
+        revoked = conn.execute(
+            """update auth_sessions set revoked_at = ?
+               where account_id = ? and revoked_at is null""",
+            (revoked_at, account_id),
+        )
+        details = f"sessions_revoked={revoked.rowcount}"
+        audit = conn.execute(
+            """insert into auth_audit_events (
+                account_id, username, event_type, actor, details, created_at
+            ) values (?, ?, 'password_reset', ?, ?, ?)""",
+            (account["account_id"], account["username"], actor, details, created_at),
+        )
+        conn.commit()
+        return {
+            "account_id": account["account_id"],
+            "username": account["username"],
+            "sessions_revoked": revoked.rowcount,
+            "audit_id": audit.lastrowid,
+        }
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

@@ -1,3 +1,4 @@
+import io
 import hashlib
 import json
 import sqlite3
@@ -651,6 +652,111 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(data.account_count("admin"), 1)
         with self.assertRaisesRegex(ValueError, "已存在管理員"):
             manage_accounts.bootstrap_admin()
+
+    def test_password_reset_rotates_password_revokes_sessions_and_audits(self):
+        old_password = "legacy-test-password-123"
+        new_password = "rotated-test-password-456"
+        account = self.create_account(
+            username="reset-user", password=old_password
+        )
+        self.login_account("reset-user", old_password)
+        other_client = TestClient(app.app, base_url="https://testserver")
+        try:
+            second_login = other_client.post(
+                "/api/auth/login",
+                headers={"Origin": "https://testserver"},
+                json={"username": "reset-user", "password": old_password},
+            )
+            self.assertEqual(second_login.status_code, 200, second_login.text)
+            session_tokens = [
+                self.client.cookies.get(auth.SESSION_COOKIE_NAME),
+                other_client.cookies.get(auth.SESSION_COOKIE_NAME),
+            ]
+            original_hash = data.get_account("reset-user")["password_hash"]
+
+            with patch("builtins.input", return_value="reset-user"), patch(
+                "manage_accounts.getpass.getpass",
+                side_effect=[new_password, new_password],
+            ):
+                result = manage_accounts.reset_password_interactive()
+
+            self.assertEqual(result["account_id"], account["account_id"])
+            self.assertEqual(result["sessions_revoked"], 2)
+            updated = data.get_account("reset-user")
+            self.assertNotEqual(updated["password_hash"], original_hash)
+            self.assertFalse(auth.verify_password(updated["password_hash"], old_password))
+            self.assertTrue(auth.verify_password(updated["password_hash"], new_password))
+
+            connection = data._connect()
+            sessions = connection.execute(
+                "select revoked_at from auth_sessions where account_id = ?",
+                (account["account_id"],),
+            ).fetchall()
+            audit = connection.execute(
+                """select account_id, username, event_type, actor, details, created_at
+                   from auth_audit_events where audit_id = ?""",
+                (result["audit_id"],),
+            ).fetchone()
+            connection.close()
+            self.assertEqual(len(sessions), 2)
+            self.assertTrue(all(row["revoked_at"] is not None for row in sessions))
+            self.assertEqual(audit["account_id"], account["account_id"])
+            self.assertEqual(audit["username"], "reset-user")
+            self.assertEqual(audit["event_type"], "password_reset")
+            self.assertEqual(audit["actor"], "local-cli")
+            self.assertEqual(audit["details"], "sessions_revoked=2")
+            self.assertTrue(audit["created_at"])
+            self.assertNotIn(new_password, repr(dict(audit)))
+
+            for client, token in zip((self.client, other_client), session_tokens):
+                denied = client.get("/api/data")
+                self.assertEqual(denied.status_code, 401)
+                self.assertNotIn(token, denied.text)
+
+            fresh_client = TestClient(app.app, base_url="https://testserver")
+            try:
+                old_login = fresh_client.post(
+                    "/api/auth/login",
+                    headers={"Origin": "https://testserver"},
+                    json={"username": "reset-user", "password": old_password},
+                )
+                self.assertEqual(old_login.status_code, 401)
+                new_login = fresh_client.post(
+                    "/api/auth/login",
+                    headers={"Origin": "https://testserver"},
+                    json={"username": "reset-user", "password": new_password},
+                )
+                self.assertEqual(new_login.status_code, 200, new_login.text)
+            finally:
+                fresh_client.close()
+        finally:
+            other_client.close()
+
+    def test_password_reset_rejects_unknown_account_before_password_prompt(self):
+        with patch("builtins.input", return_value="not-created"), patch(
+            "manage_accounts.getpass.getpass"
+        ) as password_prompt:
+            with self.assertRaisesRegex(ValueError, "bootstrap-admin"):
+                manage_accounts.reset_password_interactive()
+        password_prompt.assert_not_called()
+        self.assertEqual(data.account_count(), 0)
+        connection = data._connect()
+        self.assertEqual(
+            connection.execute("select count(*) from auth_audit_events").fetchone()[0],
+            0,
+        )
+        connection.close()
+
+    def test_password_reset_does_not_accept_credentials_as_arguments(self):
+        with patch("sys.stderr", io.StringIO()), patch(
+            "builtins.input"
+        ) as account_prompt, patch("manage_accounts.getpass.getpass") as password_prompt:
+            result = manage_accounts.main([
+                "reset-password", "reset-user", "password-from-argv",
+            ])
+        self.assertEqual(result, 2)
+        account_prompt.assert_not_called()
+        password_prompt.assert_not_called()
 
     def test_account_login_uses_generic_errors_and_revocable_secure_session(self):
         record, _ = ingestion.ingest("private.txt", SAMPLE_TEXT.encode("utf-8"))
