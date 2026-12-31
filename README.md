@@ -34,7 +34,9 @@
 
 實際支援路徑與 OCR、授權及模型失敗分支見 [Story 1A 操作流程](story-1a-flow.md)。
 
-掃描 PDF/影像的 OCR 需要另行安裝 Tesseract OCR 與繁體中文語言資料（`chi_tra`）；可用 `TESSERACT_CMD` 指定執行檔，及 `TESSERACT_LANG` 覆寫語言（預設 `chi_tra+eng`）。若 OCR 不可用，原檔仍會保存並標示「待 OCR」，不會送去初分。
+掃描 PDF/影像的 OCR 需要另行安裝 Tesseract OCR 與繁體中文語言資料（`chi_tra`）。在 Ubuntu／WSL 執行 `sudo apt update && sudo apt install tesseract-ocr tesseract-ocr-chi-tra`，再以 `tesseract --list-langs` 確認列出 `chi_tra`；Windows 安裝時也需包含繁體中文 trained data。可用 `TESSERACT_CMD` 指定執行檔，及 `TESSERACT_LANG` 覆寫語言（預設 `chi_tra+eng`）。若 OCR binary 或語言資料不可用，原檔仍會保存並標示「待 OCR」，不會送去初分。
+
+PDF、PNG、JPEG 與 TIFF 收文詳情會逐頁顯示原始頁面影像及對應擷取／OCR 文字；預覽會重新讀取並驗證保存原檔的 SHA-256，且限縮輸出影像尺寸。DOCX 目前顯示文字擷取內容，但不提供 Word 實際分頁影像（其分頁會依 Word 版面引擎而異）；請用「下載原始檔」核對 Word 頁面。
 
 「掃描／整理多頁」可透過瀏覽器相機逐頁拍攝或加入 JPEG／PNG 影像，在送出前預覽、上下移動、旋轉、裁切或移除頁面，並在瀏覽器本機組成一份 PDF。相機需 HTTPS 或 localhost 並由使用者授權；不支援相機或未授權時可選影像檔。未按匯入或取消時，不會送出暫存頁面；產生的 PDF 是伺服器保存的原始上傳檔，OCR 只讀取它，不會改寫。掃描頁數最多 100 頁，生成 PDF 上限 20 MB。完整性檢查會確認檔案可讀、擷取頁面與文字達到基本門檻，不能代替公文清冊、附件或文號的人工核對。對未通過檢查的文件，具備 review 權限的人員可留下人工檢視或要求補件的理由與稽核紀錄；這不會把文件改標完整、開放初分或取代實際補件。發文機關、文號與日期尚需人工補核。
 

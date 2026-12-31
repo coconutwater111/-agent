@@ -1135,6 +1135,76 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertNotIn(SAMPLE_TEXT, response.text)
 
+    def test_page_preview_renders_original_pdf_with_authorization_and_page_bounds(self):
+        payload = make_pdf([
+            "First page contains enough text to pass the ingestion threshold and test page rendering.",
+            "Second page contains different text and must remain a separate original page.",
+        ])
+        record, _ = ingestion.ingest("pages.pdf", payload)
+        route = f"/api/ingested/{record['doc_id']}/pages"
+
+        unauthorized = self.client.get(f"{route}/1/preview")
+        self.assertEqual(unauthorized.status_code, 401)
+
+        self.authorize("documents:read_all", document_ids=frozenset({"some-other-doc"}))
+        out_of_scope = self.client.get(f"{route}/1/preview")
+        self.assertEqual(out_of_scope.status_code, 404)
+
+        self.authorize("documents:read_all")
+        first = self.client.get(f"{route}/1/preview")
+        second = self.client.get(f"{route}/2/preview")
+        missing = self.client.get(f"{route}/3/preview")
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.headers["content-type"], "image/jpeg")
+        self.assertTrue(first.content.startswith(b"\xff\xd8\xff"))
+        self.assertNotEqual(first.content, second.content)
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(data.original_path(record["doc_id"]).read_bytes(), payload)
+
+    def test_page_preview_supports_multipage_tiff_and_rejects_docx_rendering(self):
+        from PIL import Image
+
+        first = Image.new("RGB", (40, 30), "red")
+        second = Image.new("RGB", (40, 30), "blue")
+        output = io.BytesIO()
+        first.save(output, format="TIFF", save_all=True, append_images=[second])
+        first.close()
+        second.close()
+        tiff, _ = ingestion.ingest("pages.tiff", output.getvalue())
+        self.authorize("documents:read_all")
+        preview = self.client.get(f"/api/ingested/{tiff['doc_id']}/pages/2/preview")
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertTrue(preview.content.startswith(b"\xff\xd8\xff"))
+
+        from docx import Document
+
+        document = Document()
+        document.add_paragraph(SAMPLE_TEXT)
+        docx_content = io.BytesIO()
+        document.save(docx_content)
+        docx, _ = ingestion.ingest("notice.docx", docx_content.getvalue())
+        unsupported = self.client.get(f"/api/ingested/{docx['doc_id']}/pages/1/preview")
+        self.assertEqual(unsupported.status_code, 415)
+
+    def test_ocr_text_is_displayable_alongside_its_unchanged_original_pdf_page(self):
+        payload = make_pdf(["", ""])
+        recognized = iter(["第一頁辨識文字 " * 8, "第二頁辨識文字 " * 8])
+        with patch.object(ingestion, "_ocr_available", return_value=True), \
+                patch.object(ingestion, "_ocr_image", side_effect=lambda image: next(recognized)):
+            record, _ = ingestion.ingest("scanned-pages.pdf", payload)
+
+        stored = data.get_ingested_document(record["doc_id"])
+        self.assertEqual(stored["ingestion_status"], "ready")
+        self.assertTrue(stored["page_texts"][0].startswith("第一頁"))
+        self.assertTrue(stored["page_texts"][1].startswith("第二頁"))
+        self.authorize("documents:read_all")
+        first = self.client.get(f"/api/ingested/{record['doc_id']}/pages/1/preview")
+        second = self.client.get(f"/api/ingested/{record['doc_id']}/pages/2/preview")
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(data.original_path(record["doc_id"]).read_bytes(), payload)
+
     def test_review_actions_require_permission_reason_and_keep_original_suggestion(self):
         fake_result = {
             "recipient": "教學組長",

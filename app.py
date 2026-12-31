@@ -2,6 +2,7 @@
 
 啟動：python -m uvicorn app:app --port 8000
 """
+import io
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -400,6 +401,85 @@ def original(doc_id: str, request: Request):
     if document is None or path is None or accessible["id"] != doc_id:
         raise HTTPException(404, "找不到原始收文檔案")
     return FileResponse(path, filename=document["original_filename"])
+
+
+@app.get("/api/ingested/{doc_id}/pages/{page_number}/preview")
+def ingested_page_preview(doc_id: str, page_number: int, request: Request):
+    _, accessible = auth.require_document_read(request, doc_id)
+    document = data.get_ingested_document(doc_id)
+    path = data.original_path(doc_id)
+    if document is None or path is None or accessible["id"] != doc_id:
+        raise HTTPException(404, "找不到原始收文檔案")
+    if page_number < 1 or page_number > document["page_count"]:
+        raise HTTPException(404, "找不到指定頁面")
+
+    max_dimension = 2048
+    try:
+        if document["file_type"] == "pdf":
+            import pypdfium2 as pdfium
+
+            pdf = pdfium.PdfDocument(path)
+            try:
+                if page_number > len(pdf):
+                    raise HTTPException(404, "找不到指定頁面")
+                page = pdf[page_number - 1]
+                try:
+                    width, height = page.get_size()
+                    if width <= 0 or height <= 0:
+                        raise ValueError("PDF 頁面尺寸不正確")
+                    scale = min(1.5, max_dimension / max(width, height))
+                    bitmap = page.render(scale=scale)
+                    try:
+                        image = bitmap.to_pil()
+                        try:
+                            rgb = image.convert("RGB")
+                            try:
+                                output = io.BytesIO()
+                                rgb.save(output, format="JPEG", quality=85, optimize=True)
+                                content = output.getvalue()
+                            finally:
+                                rgb.close()
+                        finally:
+                            image.close()
+                    finally:
+                        bitmap.close()
+                finally:
+                    page.close()
+            finally:
+                pdf.close()
+        elif document["file_type"] in {"png", "jpg", "jpeg", "tif", "tiff"}:
+            from PIL import Image
+
+            with Image.open(path) as source:
+                if page_number > getattr(source, "n_frames", 1):
+                    raise HTTPException(404, "找不到指定頁面")
+                source.seek(page_number - 1)
+                if source.width * source.height > 40_000_000:
+                    raise ValueError("影像頁面解析度超過安全上限")
+                image = source.convert("RGB")
+                try:
+                    image.thumbnail((max_dimension, max_dimension))
+                    output = io.BytesIO()
+                    image.save(output, format="JPEG", quality=85, optimize=True)
+                    content = output.getvalue()
+                finally:
+                    image.close()
+        else:
+            raise HTTPException(415, "此文件格式沒有可用的逐頁影像預覽，請開啟原始檔。")
+    except HTTPException:
+        raise
+    except Exception as error:
+        _LOGGER.warning(
+            "Could not render original page %s for %s: %s",
+            page_number, doc_id, type(error).__name__,
+        )
+        raise HTTPException(422, "無法產生此頁的影像預覽；原始檔未變更。") from error
+
+    return Response(
+        content=content,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.post("/api/docs/{doc_id}/send")

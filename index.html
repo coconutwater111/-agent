@@ -49,6 +49,7 @@
   .scan-page { display:grid; grid-template-columns:minmax(8rem,14rem) minmax(0,1fr); gap:.75rem; border:1px solid var(--line); border-radius:8px; padding:.75rem; }
   .scan-preview { display:grid; place-items:center; min-height:8rem; overflow:hidden; background:#eee; }
   .scan-preview img { max-width:100%; max-height:16rem; object-fit:contain; }
+  .page-preview { display:block; max-width:100%; max-height:70vh; margin:.5rem auto; object-fit:contain; background:#eee; }
   .scan-crops { display:grid; grid-template-columns:repeat(2,minmax(8rem,1fr)); gap:.25rem .75rem; }
   .scan-crops label { display:grid; grid-template-columns:auto 1fr 2rem; align-items:center; gap:.3rem; font-size:.8rem; }
   .scan-crops input { padding:0; }
@@ -786,10 +787,28 @@ function drawDoc() {
     d.responsibility_basis && el("p", {}, el("strong", { textContent: "職掌依據：" }), d.responsibility_basis),
     d.uncertainty && el("p", {}, el("strong", { textContent: "不確定性／例外：" }), d.uncertainty),
     d.page_texts?.length
-      ? el("div", {}, ...d.page_texts.map((text, index) =>
-          el("section", { className: "box" },
-            el("h3", { textContent: `第 ${index + 1} 頁 OCR／擷取文字` }),
-            el("pre", { textContent: text || "此頁沒有可讀取的文字；請檢視上方原始文件。" }))))
+      ? el("div", {}, ...d.page_texts.map((text, index) => {
+          const canPreview = d.original_filename &&
+            ["pdf", "png", "jpg", "jpeg", "tif", "tiff"].includes((d.file_type || "").toLowerCase());
+          const preview = canPreview
+            ? el("img", {
+                className: "page-preview",
+                src: `/api/ingested/${encodeURIComponent(d.id)}/pages/${index + 1}/preview`,
+                alt: `原始文件第 ${index + 1} 頁影像`,
+                loading: "lazy",
+                onerror: (event) => {
+                  event.target.replaceWith(el("p", {
+                    className: "muted",
+                    textContent: "此頁影像預覽無法顯示；請開啟原始檔檢視。",
+                  }));
+                },
+              })
+            : null;
+          return el("section", { className: "box" },
+            el("h3", { textContent: `第 ${index + 1} 頁原始影像與 OCR／擷取文字` }),
+            preview,
+            el("pre", { textContent: text || "此頁沒有可讀取的文字；請檢視原始文件。" }));
+        }))
       : el("pre", { textContent: d.text ?? "這份還沒有全文，只有主旨。執行 python get_docs.py 可以下載。" }));
 }
 
