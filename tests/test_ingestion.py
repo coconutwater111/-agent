@@ -111,6 +111,20 @@ class IngestionTests(unittest.TestCase):
             json={"username": username, "password": password},
         )
 
+    def allow_in_database(self, doc_id):
+        document = next(item for item in data.all_docs() if item["id"] == doc_id)
+        data.ensure_agent_access_records([document])
+        return data.decide_agent_access(
+            [doc_id], decision="allow", actor="test-setup",
+            reason="isolated test authorization",
+        )
+
+    def decide_access(self, doc_ids, decision="allow", reason="已確認非密件"):
+        return self.client.post(
+            "/api/agent-authorizations",
+            json={"doc_ids": doc_ids, "decision": decision, "reason": reason},
+        )
+
     def csrf_headers(self):
         return {"X-CSRF-Token": self.client.cookies.get(auth.CSRF_COOKIE_NAME, "")}
 
@@ -206,6 +220,10 @@ class IngestionTests(unittest.TestCase):
                 files=[("files", ("副本.txt", payload, "text/plain"))]
             )
             imported = first.json()["documents"][0]
+            self.assertEqual(imported["classification_status"], "blocked")
+            mocked.assert_not_called()
+            decision = self.decide_access([imported["id"]])
+            self.assertEqual(decision.status_code, 200, decision.text)
             completed = self.wait_for_classification(imported["id"])
             repeated = self.client.post(f"/api/docs/{imported['id']}/assign", json={})
 
@@ -231,8 +249,9 @@ class IngestionTests(unittest.TestCase):
         ).fetchall()
         connection.close()
         self.assertEqual([row["event_type"] for row in events],
-                         ["received", "ai_processing_cleared",
-                          "classification_processing", "classification_classified"])
+                         ["received", "classification_blocked",
+                          "agent_access_allow", "classification_processing",
+                          "classification_classified"])
 
     def test_batch_import_accepts_multiple_files_and_reports_unsupported_file(self):
         self.authorize("documents:read_all", "documents:ingest", "documents:classify")
@@ -257,6 +276,11 @@ class IngestionTests(unittest.TestCase):
                 ],
             )
             ids = [row["id"] for row in response.json()["documents"] if row.get("id")]
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(all(not row.get("classification_status") == "processing"
+                                for row in response.json()["documents"][:2]))
+            decision = self.decide_access(ids)
+            self.assertEqual(decision.status_code, 200, decision.text)
             completed = [self.wait_for_classification(doc_id) for doc_id in ids]
         self.assertEqual(response.status_code, 200, response.text)
         outcomes = response.json()["documents"]
@@ -304,6 +328,9 @@ class IngestionTests(unittest.TestCase):
                 "/api/ingest", data={"allow_ai": "true"},
                 files=[("files", ("notice-copy.txt", payload, "text/plain"))]
             )
+            imported_id = first.json()["documents"][0]["id"]
+            decision = self.decide_access([imported_id])
+            self.assertEqual(decision.status_code, 200, decision.text)
             completed = self.wait_for_classification(first.json()["documents"][0]["id"])
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(completed["classification_status"], "error")
@@ -335,6 +362,8 @@ class IngestionTests(unittest.TestCase):
                 files=[("files", ("retry.txt", payload, "text/plain"))],
             )
             doc_id = imported.json()["documents"][0]["id"]
+            decision = self.decide_access([doc_id])
+            self.assertEqual(decision.status_code, 200, decision.text)
             self.assertEqual(self.wait_for_classification(doc_id)["classification_status"], "error")
             retried = self.client.post(f"/api/docs/{doc_id}/assign", json={})
             completed = self.wait_for_classification(doc_id)
@@ -353,6 +382,7 @@ class IngestionTests(unittest.TestCase):
         ]
         connection.close()
         self.assertEqual(statuses, [
+            "classification_blocked",
             "classification_processing", "classification_error",
             "classification_processing", "classification_classified",
         ])
@@ -390,9 +420,8 @@ class IngestionTests(unittest.TestCase):
         }
         self.authorize("documents:read_all", "documents:classify", "documents:ingest")
         with patch.object(agent, "assign", return_value=result) as mocked:
-            classified = self.client.post(
-                f"/api/docs/{document['id']}/classify",
-                json={"reason": "已核實非密件，允許一般 Agent 處理"},
+            classified = self.decide_access(
+                [document["id"]], reason="已核實非密件，允許一般 Agent 處理",
             )
             completed = self.wait_for_classification(document["id"])
         self.assertEqual(classified.status_code, 200, classified.text)
@@ -402,19 +431,30 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(completed["classification_status"], "classified")
         connection = data._connect()
         clearance = connection.execute(
-            """select actor, details from audit_events where doc_id = ?
-               and event_type = 'ai_processing_cleared'""", (document["id"],)
+            """select actor, reason from agent_access_events where doc_id = ?
+               and decision = 'allow'""", (document["id"],)
         ).fetchone()
         connection.close()
         self.assertEqual(clearance["actor"], "test-subject")
-        self.assertEqual(clearance["details"], "已核實非密件，允許一般 Agent 處理")
+        self.assertEqual(clearance["reason"], "已核實非密件，允許一般 Agent 處理")
 
     def test_classification_claim_is_idempotent_and_interrupted_work_is_retryable(self):
-        record, _ = ingestion.ingest(
-            "notice.txt", SAMPLE_TEXT.encode("utf-8"), ai_processing_allowed=True
-        )
-        self.assertTrue(data.claim_ingested_classification(record["doc_id"]))
-        self.assertFalse(data.claim_ingested_classification(record["doc_id"]))
+        record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))
+        self.allow_in_database(record["doc_id"])
+        barrier = threading.Barrier(8)
+        outcomes = []
+        workers = [
+            threading.Thread(target=lambda: (barrier.wait(), outcomes.append(
+                data.claim_ingested_classification(record["doc_id"])
+            )))
+            for _ in range(8)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(outcomes.count(True), 1)
         data.recover_abandoned_classifications()
         self.assertEqual(
             data.get_ingested_document(record["doc_id"])["classification_status"], "error"
@@ -422,15 +462,13 @@ class IngestionTests(unittest.TestCase):
         self.assertTrue(data.claim_ingested_classification(record["doc_id"]))
 
     def test_startup_sweep_classifies_only_ready_cleared_pending_documents_once(self):
-        cleared, _ = ingestion.ingest(
-            "cleared.txt", SAMPLE_TEXT.encode("utf-8"), ai_processing_allowed=True
-        )
+        cleared, _ = ingestion.ingest("cleared.txt", SAMPLE_TEXT.encode("utf-8"))
+        self.allow_in_database(cleared["doc_id"])
         uncleared, _ = ingestion.ingest(
             "uncleared.txt", (SAMPLE_TEXT + "另一件公文").encode("utf-8")
         )
-        incomplete, _ = ingestion.ingest(
-            "short.txt", "內容太短".encode("utf-8"), ai_processing_allowed=True
-        )
+        incomplete, _ = ingestion.ingest("short.txt", "內容太短".encode("utf-8"))
+        self.allow_in_database(incomplete["doc_id"])
         fake_result = {
             "recipient": "教學組長", "topic": "課程教學", "action": "要辦理",
             "reason": "依據原文", "evidence": SAMPLE_TEXT[:20],
@@ -459,14 +497,15 @@ class IngestionTests(unittest.TestCase):
         ).fetchall()
         connection.close()
         self.assertEqual({row["doc_id"] for row in blocked_events},
-                         {uncleared["doc_id"], incomplete["doc_id"]})
+                         {uncleared["doc_id"]})
         self.assertTrue(all(row["details"] for row in blocked_events))
 
     def test_classification_route_returns_while_model_worker_is_blocked(self):
         self.authorize("documents:read_all", "documents:classify")
         record, _ = ingestion.ingest(
-            "background.txt", SAMPLE_TEXT.encode("utf-8"), ai_processing_allowed=True
+            "background.txt", SAMPLE_TEXT.encode("utf-8")
         )
+        self.allow_in_database(record["doc_id"])
         model_started = threading.Event()
         release_model = threading.Event()
         request_done = threading.Event()
@@ -522,7 +561,7 @@ class IngestionTests(unittest.TestCase):
         with patch.object(agent, "assign") as mocked:
             response = self.client.post("/api/docs/D007/assign", json={})
         self.assertEqual(response.status_code, 409)
-        self.assertIn("授權紀錄", response.json()["detail"])
+        self.assertIn("Agent 授權頁", response.json()["detail"])
         mocked.assert_not_called()
 
     def test_model_info_does_not_expose_url_credentials_or_query_tokens(self):
@@ -557,6 +596,119 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual([document["id"] for document in response.json()["items"]], ["D007"])
         self.assertNotIn(SAMPLE_TEXT, response.text)
+
+    def test_agent_authorization_queue_includes_existing_documents_and_requires_full_staff_access(self):
+        self.authorize("documents:read_all", "documents:classify")
+        response = self.client.get("/api/agent-authorizations")
+        self.assertEqual(response.status_code, 200, response.text)
+        items = response.json()["items"]
+        self.assertTrue(any(item["id"] == "D007" for item in items))
+        existing = next(item for item in items if item["id"] == "D007")
+        self.assertIn("待確認讀取授權", existing["status"])
+
+        self.authorize("documents:classify")
+        denied = self.client.get("/api/agent-authorizations")
+        self.assertEqual(denied.status_code, 403)
+
+    def test_existing_suggestion_requires_authorization_but_is_not_reclassified(self):
+        self.authorize("documents:read_all", "documents:classify")
+        data.save("D007", recipient="教學組長", topic="課程教學", reason="既有建議")
+        with patch.object(agent, "assign") as mocked:
+            response = self.decide_access(["D007"])
+        self.assertEqual(response.status_code, 200, response.text)
+        decision = response.json()["decisions"][0]
+        self.assertEqual(decision["decision"], "allowed")
+        self.assertEqual(decision["classification_status"], "classified")
+        self.assertFalse(any(item["id"] == "D007" for item in response.json()["items"]))
+        mocked.assert_not_called()
+
+    def test_scoped_user_cannot_read_or_decide_authorization_for_another_document(self):
+        record, _ = ingestion.ingest(
+            "restricted.txt", ("UNIQUE_RESTRICTED_MARKER " + SAMPLE_TEXT).encode("utf-8")
+        )
+        doc_id = record["doc_id"]
+        data.ensure_agent_access_records([data.get_doc(doc_id)])
+        app.app.state.auth_provider = _TestProvider(auth.Principal(
+            subject="scoped-user",
+            permissions=frozenset({"documents:read_assigned", "documents:classify"}),
+            person="教學組長",
+            document_ids=frozenset(),
+        ))
+        read = self.client.get(f"/api/docs/{doc_id}")
+        queue = self.client.get("/api/agent-authorizations")
+        decision = self.client.post(
+            "/api/agent-authorizations",
+            json={"doc_ids": [doc_id], "decision": "allow", "reason": "test"},
+        )
+        self.assertEqual(read.status_code, 404)
+        self.assertEqual(queue.status_code, 403)
+        self.assertEqual(decision.status_code, 403)
+        self.assertNotIn("UNIQUE_RESTRICTED_MARKER", read.text + queue.text + decision.text)
+        self.assertEqual(data.get_agent_access_records([doc_id])[doc_id]["decision"], "pending")
+
+    def test_agent_access_decisions_are_atomic_and_denial_keeps_original_out_of_agent(self):
+        self.authorize("documents:read_all", "documents:ingest", "documents:classify")
+        first = self.client.post(
+            "/api/ingest",
+            files=[("files", ("first.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
+        ).json()["documents"][0]
+        second = self.client.post(
+            "/api/ingest",
+            files=[("files", ("second.txt", (SAMPLE_TEXT + "補充段落").encode(), "text/plain"))],
+        ).json()["documents"][0]
+
+        with patch.object(agent, "assign") as mocked:
+            deny = self.decide_access([second["id"]], "deny", "機密，拒絕 Agent 讀取")
+            self.assertEqual(deny.status_code, 200, deny.text)
+            batch = self.decide_access([first["id"], second["id"]], "allow")
+            self.assertEqual(batch.status_code, 409, batch.text)
+            mocked.assert_not_called()
+
+        records = data.get_agent_access_records([first["id"], second["id"]])
+        self.assertEqual(records[first["id"]]["decision"], "pending")
+        self.assertEqual(records[second["id"]]["decision"], "denied")
+        self.assertEqual(records[second["id"]]["classification_status"], "blocked")
+        self.assertTrue(data.original_path(second["id"]).is_file())
+        self.assertEqual(
+            self.client.post(f"/api/docs/{second['id']}/assign", json={}).status_code, 409,
+        )
+        connection = data._connect()
+        event = connection.execute(
+            """select actor, decision, reason, created_at from agent_access_events
+               where doc_id = ? order by event_id""", (second["id"],)
+        ).fetchone()
+        connection.close()
+        self.assertEqual(tuple(event)[:3], ("test-subject", "deny", "機密，拒絕 Agent 讀取"))
+        self.assertTrue(event["created_at"])
+
+    def test_repeated_allow_is_idempotent_and_does_not_schedule_a_second_agent_call(self):
+        self.authorize("documents:read_all", "documents:ingest", "documents:classify")
+        document = self.client.post(
+            "/api/ingest",
+            files=[("files", ("repeat.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
+        ).json()["documents"][0]
+        result = {
+            "recipient": "教學組長", "topic": "課程教學", "action": "要辦理",
+            "reason": "依據原文", "evidence": SAMPLE_TEXT[:20],
+            "responsibility_basis": "課業輔導", "uncertainty": "建議人工覆核",
+            "steps": [],
+        }
+        with patch.object(agent, "assign", return_value=result) as mocked:
+            first = self.decide_access([document["id"]])
+            self.assertEqual(first.status_code, 200, first.text)
+            self.wait_for_classification(document["id"])
+            repeated = self.decide_access([document["id"]])
+            self.assertEqual(repeated.status_code, 200, repeated.text)
+            self.assertFalse(repeated.json()["decisions"][0]["changed"])
+
+        self.assertEqual(mocked.call_count, 1)
+        connection = data._connect()
+        count = connection.execute(
+            """select count(*) from agent_access_events
+               where doc_id = ? and decision = 'allow'""", (document["id"],)
+        ).fetchone()[0]
+        connection.close()
+        self.assertEqual(count, 1)
 
     def test_scan_waits_for_ocr_and_is_not_classified(self):
         self.authorize("documents:read_all", "documents:ingest")
@@ -1227,6 +1379,8 @@ class IngestionTests(unittest.TestCase):
                 files=[("files", ("review.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
             )
             doc_id = ingested.json()["documents"][0]["id"]
+            self.assertEqual(ingested.json()["documents"][0]["classification_status"], "blocked")
+            self.assertEqual(self.decide_access([doc_id]).status_code, 200)
             self.wait_for_classification(doc_id)
 
         app.app.state.auth_provider = _TestProvider(auth.Principal(

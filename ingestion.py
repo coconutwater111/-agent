@@ -165,9 +165,7 @@ def _store_original(sha256: str, filename: str, content: bytes) -> str:
     return stored_name
 
 
-def prepare_document(
-    filename: str, content: bytes, *, ai_processing_allowed: bool = False, clearance_actor: str = ""
-) -> dict:
+def prepare_document(filename: str, content: bytes) -> dict:
     """Validate, persist an immutable original, and prepare page-preserving extracted text."""
     filename = _safe_filename(filename)
     if not content:
@@ -224,8 +222,6 @@ def prepare_document(
         "doc_no": "",
         "date": "",
         "source": "browser_upload",
-        "ai_processing_allowed": ai_processing_allowed,
-        "clearance_actor": clearance_actor,
         "page_count": len(page_texts),
         "page_texts": page_texts,
         "text": combined_text,
@@ -234,9 +230,5 @@ def prepare_document(
     }
 
 
-def ingest(
-    filename: str, content: bytes, *, ai_processing_allowed: bool = False, clearance_actor: str = ""
-) -> tuple[dict, bool]:
-    return data.register_ingested_document(prepare_document(
-        filename, content, ai_processing_allowed=ai_processing_allowed, clearance_actor=clearance_actor
-    ))
+def ingest(filename: str, content: bytes) -> tuple[dict, bool]:
+    return data.register_ingested_document(prepare_document(filename, content))

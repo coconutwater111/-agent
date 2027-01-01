@@ -38,8 +38,11 @@
   #dropzone.dragging { background:var(--soft); border-color:var(--accent); }
   #upload-input { display:none; }
   #review-reason { width:100%; min-height:4rem; margin:.5rem 0; }
-  #allow-ai-note { max-width:32rem; font-size:.8rem; }
   .processing-warning { max-width:40rem; }
+  .authorization-actions { display:grid; gap:.6rem; padding:.75rem; margin-bottom:1rem;
+                          border:1px solid var(--line); border-radius:8px; }
+  .authorization-card h3 { margin:.5rem 0; }
+  .authorization-reason { display:grid; gap:.25rem; font-size:.85rem; }
   .scan-dialog { position:fixed; inset:0; z-index:5; display:grid; place-items:center; padding:1rem; background:#0008; }
   .scan-dialog[hidden] { display:none; }
   .scan-sheet { width:min(58rem,100%); max-height:92vh; overflow:auto; background:#fff; border-radius:12px; padding:1rem; }
@@ -123,6 +126,8 @@ const CLERK = "文書組長";
 const $ = (s) => document.querySelector(s);
 let docs = [], people = [], groups = [], person = CLERK, docId = null, selectedUnit = null;
 let busy = false, query = "", queueFilter = "all", modelUrl = "", statusTimer = null, statusRequest = false;
+let viewMode = "units", authorizationQueue = [], selectedAuthorizationIds = new Set();
+let authorizationReason = "";
 let currentUser = null, askPerson = null;
 const answers = {};  // 每個人的問答，重新整理就清空
 
@@ -165,8 +170,12 @@ function clearAccountView() {
   docs = [];
   people = [];
   groups = [];
+  authorizationQueue = [];
+  selectedAuthorizationIds.clear();
+  authorizationReason = "";
   person = CLERK;
   selectedUnit = null;
+  viewMode = "units";
   docId = null;
   for (const key of Object.keys(answers)) delete answers[key];
 }
@@ -214,13 +223,19 @@ async function initializeApp() {
       person = currentUser.role === "teacher" ? currentUser.person : CLERK;
       selectedUnit = null;
       modelUrl = currentUser.role === "teacher" ? "" : (await api("/api/model-info")).model_url;
+      authorizationQueue = currentUser.role === "teacher"
+        ? []
+        : (await api("/api/agent-authorizations")).items;
       if (!people.includes(askPerson)) askPerson = people[0] ?? null;
       say("");
     } else {
       docs = [];
       people = [];
       groups = [];
+      authorizationQueue = [];
+      selectedAuthorizationIds.clear();
       selectedUnit = null;
+      viewMode = "units";
       modelUrl = "";
       person = CLERK;
       docId = null;
@@ -257,6 +272,7 @@ const waiting = () => docs.filter((d) => !d.sent_to);
 const received = (name) => docs.filter((d) => d.sent_to === name);
 
 function selectUnit(unit) {
+  viewMode = "units";
   selectedUnit = unit;
   docId = null;
   draw();
@@ -272,6 +288,9 @@ function startStatusPolling() {
       const byId = new Map(latest.docs.map((d) => [d.id, d]));
       docs = docs.map((d) => ({ ...d, ...(byId.get(d.id) ?? {}) }));
       groups = latest.groups;
+      if (currentUser.role !== "teacher") {
+        authorizationQueue = (await api("/api/agent-authorizations")).items;
+      }
       draw();
     } catch (error) {
       if (currentUser) say(error.message, true);
@@ -287,7 +306,6 @@ async function uploadFiles(files) {
   await run(async () => {
     const body = new FormData();
     for (const file of files) body.append("files", file);
-    body.append("allow_ai", String($("#allow-ai").checked));
     const csrf = document.cookie.split("; ").find((cookie) => cookie.startsWith("local_account_csrf="));
     const headers = csrf ? { "X-CSRF-Token": decodeURIComponent(csrf.slice("local_account_csrf=".length)) } : {};
     const response = await fetch("/api/ingest", { method: "POST", headers, body });
@@ -295,6 +313,7 @@ async function uploadFiles(files) {
     if (!response.ok) throw new Error(result.detail || `匯入失敗 ${response.status}`);
     docs = result.items;
     groups = result.groups;
+    authorizationQueue = (await api("/api/agent-authorizations")).items;
     draw();
     accepted = result.documents.some((item) => item.id);
     const summary = result.documents.map((item) => item.error
@@ -698,13 +717,101 @@ function reviewIntegrity(d, decision) {
   });
 }
 
-function classifyAfterClearance(d) {
-  const reason = $("#review-reason").value.trim();
-  if (!reason) return say("請說明為何確認此文件可送一般 Agent 處理", true);
+function submitAgentAuthorization(docIds, decision) {
+  const reason = ($("#agent-access-reason")?.value ?? authorizationReason).trim();
+  if (!docIds.length || busy) return;
   return run(async () => {
-    update(await api(`/api/docs/${d.id}/classify`, { reason }));
-    say("已授權並排入背景初分；可在狀態更新後檢視建議。");
+    const result = await api("/api/agent-authorizations", { doc_ids: docIds, decision, reason });
+    authorizationReason = "";
+    authorizationQueue = result.items;
+    ({ docs, groups } = await api("/api/data"));
+    selectedAuthorizationIds = new Set(
+      [...selectedAuthorizationIds].filter((id) => authorizationQueue.some((item) => item.id === id)),
+    );
+    const blocked = result.decisions.filter((item) => item.classification_status === "blocked").length;
+    say(decision === "deny"
+      ? `已拒絕 ${result.decisions.length} 份公文送交 Agent；原檔保留並列入人工處理。`
+      : `已記錄 ${result.decisions.length} 份公文的讀取授權；${blocked} 份未通過完整性檢查，留在人工處理。`);
   });
+}
+
+function drawAuthorizationQueue() {
+  const pendingIds = new Set(authorizationQueue.map((item) => item.id));
+  selectedAuthorizationIds = new Set(
+    [...selectedAuthorizationIds].filter((id) => pendingIds.has(id)),
+  );
+  const selectedIds = [...selectedAuthorizationIds];
+  const selector = (item) => {
+    const checkbox = el("input", {
+      type: "checkbox",
+      checked: selectedAuthorizationIds.has(item.id),
+      ariaLabel: `選取 ${item.id} ${item.subject}`,
+      onchange: (event) => {
+        if (event.target.checked) selectedAuthorizationIds.add(item.id);
+        else selectedAuthorizationIds.delete(item.id);
+        drawAuthorizationQueue();
+      },
+    });
+    return el("article", { className: "box authorization-card" },
+      el("label", { className: "row" }, checkbox, "選取此公文"),
+      el("h3", { textContent: `${item.id}｜${item.subject}` }),
+      el("p", { className: "muted", textContent: `來源：${item.source}；狀態：${item.status}` }),
+      item.classification_detail &&
+        el("p", { className: "muted", textContent: item.classification_detail }),
+      item.has_existing_result &&
+        el("p", { className: "muted", textContent: "此筆已有既存建議或分派；允許後不會重複送出初分。" }),
+      el("div", { className: "row" },
+        el("button", {
+          textContent: "允許 Agent 讀取",
+          disabled: busy,
+          onclick: () => submitAgentAuthorization([item.id], "allow"),
+        }),
+        el("button", {
+          textContent: "拒絕／機密，不給 Agent",
+          disabled: busy,
+          onclick: () => submitAgentAuthorization([item.id], "deny"),
+        })));
+  };
+  $("#list").replaceChildren(
+    el("div", { className: "authorization-actions" },
+      el("strong", { textContent: `待授權公文 ${authorizationQueue.length}` }),
+      el("label", { className: "row" },
+        el("input", { type: "checkbox", ariaLabel: "全選待授權公文",
+          checked: authorizationQueue.length > 0 && selectedIds.length === authorizationQueue.length,
+          disabled: !authorizationQueue.length || busy,
+          onchange: (event) => {
+            selectedAuthorizationIds = event.target.checked
+              ? new Set(authorizationQueue.map((item) => item.id))
+              : new Set();
+            drawAuthorizationQueue();
+          } }),
+        "全選"),
+      el("label", { className: "authorization-reason" },
+        "授權／拒絕理由（選填）",
+        el("input", { id: "agent-access-reason", type: "text", maxLength: 2000,
+          value: authorizationReason,
+          placeholder: "理由會寫入稽核紀錄",
+          oninput: (event) => { authorizationReason = event.target.value; } })),
+      el("div", { className: "row" },
+        el("button", {
+          textContent: `允許所選 ${selectedIds.length} 份`,
+          disabled: !selectedIds.length || busy,
+          onclick: () => submitAgentAuthorization(selectedIds, "allow"),
+        }),
+        el("button", {
+          textContent: `拒絕／機密所選 ${selectedIds.length} 份`,
+          disabled: !selectedIds.length || busy,
+          onclick: () => submitAgentAuthorization(selectedIds, "deny"),
+        })),
+      el("p", { className: "muted processing-warning",
+        textContent: `允許即表示已確認該文件非密件／非限制資料。只有內容與完整性檢查通過後，才會將全文送至 ${modelUrl || "設定的 MODEL_URL"}；拒絕只封鎖 Agent 讀取，不刪除原檔。` })),
+    ...(authorizationQueue.length
+      ? authorizationQueue.map(selector)
+      : [el("p", { className: "muted", textContent: "目前沒有待授權公文。新增上傳與既有未決公文都會顯示在此頁。" })]));
+  $("#doc").replaceChildren(
+    el("h2", { textContent: "Agent 讀取授權" }),
+    el("p", { className: "muted",
+      textContent: "請逐筆確認允許或拒絕。決策完成後會立即從此待授權清單移除；允許的完整公文會排入背景初分，拒絕的原檔保留並維持人工處理。" }));
 }
 
 function draw() {
@@ -714,20 +821,33 @@ function draw() {
     : isStaff
       ? el("div", {},
         el("p", { className: "muted", textContent: `${currentUser.role === "admin" ? "管理員" : "文書人員"}｜待處理 ${waiting().length}` }),
+        el("button", { type: "button", ariaCurrent: String(viewMode === "units"),
+          onclick: () => selectUnit(null) }, "單位分組"),
+        el("button", { type: "button", ariaCurrent: String(viewMode === "authorization"),
+          onclick: () => { viewMode = "authorization"; docId = null; draw(); } },
+          "Agent 授權", el("span", { className: "muted", textContent: String(authorizationQueue.length) })),
         el("hr"),
-        el("button", { type: "button", ariaCurrent: String(selectedUnit === null),
-          onclick: () => selectUnit(null) }, "全部公文", el("span", { textContent: String(docs.length) })),
-        ...groups.map((group) => el("button", { type: "button",
+        ...(viewMode === "units" ? [
+          el("button", { type: "button", ariaCurrent: String(selectedUnit === null),
+            onclick: () => selectUnit(null) }, "全部公文", el("span", { textContent: String(docs.length) })),
+          ...groups.map((group) => el("button", { type: "button",
           ariaCurrent: String(selectedUnit === group.unit),
           onclick: () => selectUnit(group.unit) },
           el("span", { textContent: group.unit }),
           el("span", { className: "muted",
-              textContent: `待確認 ${group.awaiting_count}｜已確認 ${group.confirmed_count}` }))))
+              textContent: `待確認 ${group.awaiting_count}｜已確認 ${group.confirmed_count}` }))),
+        ] : []))
       : el("p", { className: "muted", textContent: `${person}｜已收 ${received(person).length}` }));
 
   if (!currentUser) {
     $("#list").replaceChildren(el("p", { className: "muted", textContent: "請先登入以載入公文。" }));
     drawDoc();
+    drawAsk();
+    return;
+  }
+
+  if (isStaff && viewMode === "authorization") {
+    drawAuthorizationQueue();
     drawAsk();
     return;
   }
@@ -775,11 +895,8 @@ function draw() {
         el("label", { id: "dropzone", textContent: "匯入／拖曳公文" },
           el("input", { id: "upload-input", type: "file", multiple: true,
             accept: ".pdf,.docx,.txt,.png,.jpg,.jpeg,.tif,.tiff" })),
-        el("label", {}, el("input", { id: "allow-ai", type: "checkbox" }),
-          el("span", { id: "allow-ai-note",
-            textContent: `我已確認本批每份文件均非密件／非限制資料；完整文字會自動傳送至 ${modelUrl || "設定的 MODEL_URL"} 初分。未勾選則只登錄，不送模型。` })),
         el("p", { className: "muted processing-warning",
-          textContent: "模型服務會接收文件全文。確認 MODEL_URL 指向信任的服務；不完整、待 OCR 或未勾選文件不會自動送出。" }))] : []),
+          textContent: "上傳只登錄公文並加入「Agent 授權」頁；未經逐筆允許不會送交 Agent。完整檢查通過後授權的文件才會傳送全文至信任的 MODEL_URL。" }))] : []),
       el("div", { id: "queue-filters" },
         el("input", { type: "search", ariaLabel: "搜尋公文", placeholder: "搜尋編號、主旨、機關、單位或日期",
           value: query, oninput: (e) => { query = e.target.value; draw(); const input = $('#list input[type=search]'); input.focus(); input.setSelectionRange(query.length, query.length); } }),
@@ -833,8 +950,8 @@ function drawDoc() {
         : el("p", { className: "muted", textContent: "還沒處理。" }),
       isStaff && el("div", { className: "row" },
         d.ingestion_status === "ready" && !d.ai_processing_allowed
-          ? el("button", { textContent: "授權後送一般 Agent 初分", disabled: busy,
-              onclick: () => classifyAfterClearance(d) })
+          ? el("button", { textContent: "前往 Agent 授權頁",
+              onclick: () => { viewMode = "authorization"; docId = null; draw(); } })
           : d.ingestion_status !== "ready" && d.ingestion_status
             ? el("span", { className: "muted", textContent: "需先完成 OCR／完整性處理，不能送 Agent" })
             : d.classification_status === "error"

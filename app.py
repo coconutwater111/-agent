@@ -8,7 +8,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -23,20 +23,22 @@ _CLASSIFICATION_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix=
 _LOGGER = logging.getLogger(__name__)
 
 
-def _classify_claimed_document(doc_id: str) -> None:
+def _classify_authorized_document(doc_id: str) -> None:
     try:
         result = agent.assign(doc_id)
         data.save(doc_id, **{
             **result,
             "steps": json.dumps(result["steps"], ensure_ascii=False),
         })
-        data.update_ingested_status(doc_id, classification_status="classified")
+        data.update_agent_classification_status(doc_id, classification_status="classified")
     except agent.AgentError as error:
-        data.update_ingested_status(doc_id, classification_status="error", detail=str(error))
+        data.update_agent_classification_status(
+            doc_id, classification_status="error", detail=str(error)
+        )
     except Exception as error:
         _LOGGER.exception("Unexpected classification failure for %s", doc_id)
         try:
-            data.update_ingested_status(
+            data.update_agent_classification_status(
                 doc_id, classification_status="error",
                 detail=f"初分程式錯誤：{type(error).__name__}",
             )
@@ -44,34 +46,64 @@ def _classify_claimed_document(doc_id: str) -> None:
             _LOGGER.exception("Could not save classification failure for %s", doc_id)
 
 
-def schedule_ingested_classification(doc_id: str) -> dict:
-    if not data.claim_ingested_classification(doc_id):
-        raise HTTPException(409, "此公文目前無法初分；請確認完整性檢查及 Agent 處理授權。")
+def _classification_readiness(document: dict) -> tuple[bool, str]:
+    if document.get("ingestion_status"):
+        ready = (
+            document["ingestion_status"] == "ready"
+            and bool(document.get("page_texts"))
+            and all(isinstance(text, str) and text.strip() for text in document["page_texts"])
+            and len("".join(document.get("page_texts", [])).strip()) >= ingestion.MIN_TEXT_CHARACTERS
+        )
+        return ready, document.get("status_detail") or (
+            "" if ready else "OCR／完整性檢查未通過；需人工處理，未送交 Agent。"
+        )
+    text = document.get("text")
+    ready = isinstance(text, str) and len(text.strip()) >= ingestion.MIN_TEXT_CHARACTERS
+    return ready, "" if ready else "既有公文缺少足夠文字內容；需人工處理，未送交 Agent。"
+
+
+def _schedule_authorized_classification(doc_id: str, *, legacy_ready: bool = False) -> bool:
+    if not data.claim_authorized_classification(doc_id, legacy_ready=legacy_ready):
+        return False
     try:
-        _CLASSIFICATION_EXECUTOR.submit(_classify_claimed_document, doc_id)
+        _CLASSIFICATION_EXECUTOR.submit(_classify_authorized_document, doc_id)
     except RuntimeError as error:
-        data.update_ingested_status(
+        data.update_agent_classification_status(
             doc_id, classification_status="error",
             detail="無法排入背景初分工作。",
         )
-        raise HTTPException(503, "目前無法排入背景初分工作。") from error
+        _LOGGER.warning("Could not schedule authorized classification for %s: %s", doc_id, error)
+        return False
+    return True
+
+
+def _try_schedule_authorized_classification(doc_id: str) -> bool:
+    document = data.get_doc(doc_id)
+    if document is None:
+        return False
+    readiness, detail = _classification_readiness(document)
+    if not readiness:
+        data.update_agent_classification_status(
+            doc_id, classification_status="blocked", detail=detail
+        )
+        return False
+    return _schedule_authorized_classification(
+        doc_id, legacy_ready=not bool(document.get("ingestion_status"))
+    )
+
+
+def schedule_ingested_classification(doc_id: str) -> dict:
+    if not _try_schedule_authorized_classification(doc_id):
+        raise HTTPException(409, "此公文尚未授權、未通過完整性檢查，或已在處理中。")
     return find(doc_id)
 
 
 def sweep_pending_classifications() -> int:
     data.block_unapproved_pending_classifications()
     scheduled = 0
-    for doc_id in data.pending_ingested_classification_ids():
-        if data.claim_ingested_classification(doc_id):
-            try:
-                _CLASSIFICATION_EXECUTOR.submit(_classify_claimed_document, doc_id)
-                scheduled += 1
-            except RuntimeError:
-                _LOGGER.exception("Could not schedule pending classification for %s", doc_id)
-                data.update_ingested_status(
-                    doc_id, classification_status="error",
-                    detail="無法排入背景初分工作。",
-                )
+    for doc_id in data.pending_authorized_classification_ids():
+        if _try_schedule_authorized_classification(doc_id):
+            scheduled += 1
     return scheduled
 
 
@@ -93,6 +125,12 @@ class Review(BaseModel):
 
 class AIProcessingClearance(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
+
+
+class AgentAccessDecision(BaseModel):
+    doc_ids: list[str] = Field(min_length=1, max_length=100)
+    decision: str
+    reason: str = Field(default="", max_length=2000)
 
 
 class IntegrityReview(BaseModel):
@@ -174,6 +212,46 @@ def safe_model_endpoint() -> str:
     if port:
         host = f"{host}:{port}"
     return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def _require_agent_access_manager(request: Request) -> auth.Principal:
+    principal = auth.require_permission(request, "documents:classify")
+    if "documents:read_all" not in principal.permissions:
+        raise HTTPException(403, "Agent 授權佇列需要完整公文讀取權限。")
+    return principal
+
+
+def _agent_authorization_queue(principal: auth.Principal) -> list[dict]:
+    documents = auth.visible_documents(principal)
+    data.ensure_agent_access_records(documents)
+    authorizations = data.get_agent_access_records([document["id"] for document in documents])
+    items = []
+    for document in documents:
+        authorization = authorizations.get(document["id"])
+        if not authorization or authorization["decision"] != "pending":
+            continue
+        ingestion_status = document.get("ingestion_status")
+        if ingestion_status == "ready":
+            status = "完整性檢查通過，待授權"
+        elif ingestion_status:
+            status = f"{ingestion_status}，待授權"
+        elif document.get("recipient") or document.get("sent_to"):
+            status = "既有建議或分派，待確認讀取授權"
+        elif document.get("text"):
+            status = "既有資料庫公文，待確認讀取授權"
+        else:
+            status = "既有公文缺少可讀全文，待人工處理"
+        items.append({
+            "id": document["id"],
+            "subject": document.get("subject") or "（無主旨）",
+            "source": document.get("source") or "既有資料庫",
+            "status": status,
+            "ingestion_status": ingestion_status or "",
+            "classification_status": authorization["classification_status"],
+            "classification_detail": authorization["classification_detail"],
+            "has_existing_result": bool(document.get("recipient") or document.get("sent_to")),
+        })
+    return items
 
 
 @app.get("/")
@@ -285,6 +363,63 @@ def model_info(request: Request):
     return {"model_url": safe_model_endpoint()}
 
 
+@app.get("/api/agent-authorizations")
+def agent_authorizations(request: Request):
+    principal = _require_agent_access_manager(request)
+    items = _agent_authorization_queue(principal)
+    return {"items": items, "pending_count": len(items)}
+
+
+@app.post("/api/agent-authorizations")
+def decide_agent_authorizations(body: AgentAccessDecision, request: Request):
+    principal = _require_agent_access_manager(request)
+    if body.decision not in {"allow", "deny"}:
+        raise HTTPException(400, "decision 必須是 allow 或 deny。")
+    if len(body.doc_ids) != len(set(body.doc_ids)):
+        raise HTTPException(400, "同一筆批次不可重複包含公文。")
+
+    documents = auth.visible_documents(principal)
+    by_id = {document["id"]: document for document in documents}
+    if any(doc_id not in by_id for doc_id in body.doc_ids):
+        raise HTTPException(404, "找不到可授權的公文。")
+    data.ensure_agent_access_records(documents)
+    legacy_readiness = {
+        doc_id: _classification_readiness(by_id[doc_id])[0]
+        for doc_id in body.doc_ids
+        if not by_id[doc_id].get("ingestion_status")
+    }
+    try:
+        decisions = data.decide_agent_access(
+            body.doc_ids,
+            decision=body.decision,
+            actor=principal.subject,
+            reason=body.reason,
+            legacy_readiness=legacy_readiness,
+        )
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+
+    if body.decision == "allow":
+        for decision in decisions:
+            if decision["decision"] == "allowed" and decision["classification_status"] == "pending":
+                _try_schedule_authorized_classification(decision["doc_id"])
+
+    latest = data.get_agent_access_records(body.doc_ids)
+    return {
+        "decisions": [
+            {
+                "id": doc_id,
+                "decision": latest[doc_id]["decision"],
+                "classification_status": latest[doc_id]["classification_status"],
+                "classification_detail": latest[doc_id]["classification_detail"],
+                "changed": decision["changed"],
+            }
+            for doc_id, decision in zip(body.doc_ids, decisions)
+        ],
+        "items": _agent_authorization_queue(principal),
+    }
+
+
 @app.get("/api/classification-status")
 def classification_status(request: Request):
     principal = auth.require_principal(request)
@@ -305,15 +440,12 @@ def assign(doc_id: str, request: Request):
     principal, _ = auth.require_document_read(request, doc_id)
     if "documents:classify" not in principal.permissions:
         raise HTTPException(403, "目前身分沒有執行初分的權限。")
-    ingested = data.get_ingested_document(doc_id)
-    if ingested is None:
-        raise HTTPException(
-            409,
-            "此既有公文沒有完整性與非限制資料授權紀錄，不能自動送往模型。",
-        )
-    if not ingested["ai_processing_allowed"]:
-        raise HTTPException(403, "尚未由人員確認此文件可送一般 Agent 處理。")
-    return schedule_ingested_classification(doc_id)
+    authorization = data.get_agent_access_records([doc_id]).get(doc_id)
+    if not authorization or authorization["decision"] != "allowed":
+        raise HTTPException(409, "請先在 Agent 授權頁明確允許此公文。")
+    if not _try_schedule_authorized_classification(doc_id):
+        raise HTTPException(409, "此公文目前不能初分；請確認完整性、授權及目前處理狀態。")
+    return find(doc_id)
 
 
 @app.post("/api/docs/{doc_id}/classify")
@@ -321,28 +453,22 @@ def classify_after_clearance(doc_id: str, body: AIProcessingClearance, request: 
     principal, _ = auth.require_document_read(request, doc_id)
     if "documents:classify" not in principal.permissions:
         raise HTTPException(403, "目前身分沒有執行初分的權限。")
-    document = data.get_ingested_document(doc_id)
-    if document is None:
-        raise HTTPException(404, "找不到可存取的收文")
-    if not document["ai_processing_allowed"]:
-        try:
-            data.clear_ingested_for_ai(doc_id, actor=principal.subject, reason=body.reason)
-        except ValueError as error:
-            raise HTTPException(409, str(error)) from error
-    return schedule_ingested_classification(doc_id)
+    authorization = data.get_agent_access_records([doc_id]).get(doc_id)
+    if not authorization or authorization["decision"] != "allowed":
+        raise HTTPException(409, "請先在 Agent 授權頁明確允許此公文。")
+    if not _try_schedule_authorized_classification(doc_id):
+        raise HTTPException(409, "此公文目前不能初分；請確認完整性、授權及目前處理狀態。")
+    return find(doc_id)
 
 
 @app.post("/api/ingest")
 def ingest_files(
     request: Request,
     files: list[UploadFile] = File(...),
-    allow_ai: bool = Form(False),
 ):
     principal = auth.require_permission(request, "documents:ingest")
     if "documents:read_all" not in principal.permissions:
         raise HTTPException(403, "匯入收文需要完整讀取權限，避免回傳未授權文件資料。")
-    if allow_ai and not {"documents:classify", "documents:read_all"} <= principal.permissions:
-        raise HTTPException(403, "此身分無權核准將文件送交一般 Agent 處理。")
     if not files:
         raise HTTPException(400, "請選擇至少一個檔案")
     if len(files) > ingestion.MAX_BATCH_FILES:
@@ -359,18 +485,15 @@ def ingest_files(
             document, created = ingestion.ingest(
                 upload.filename or "",
                 content,
-                ai_processing_allowed=allow_ai,
-                clearance_actor=principal.subject if allow_ai else "",
             )
             document = data.get_ingested_document(document["doc_id"])
-            if created and document["ingestion_status"] == "ready" and document["ai_processing_allowed"]:
-                schedule_ingested_classification(document["doc_id"])
-            elif created:
+            if created:
                 data.update_ingested_status(
                     document["doc_id"], classification_status="blocked",
                     detail=document["status_detail"] or (
-                        "尚未由授權人員確認此文件可送一般 Agent 處理。"
-                        if not document["ai_processing_allowed"] else "文件完整性檢查未通過。"
+                        "待於 Agent 授權頁逐筆確認；尚未送交 Agent。"
+                        if document["ingestion_status"] == "ready"
+                        else "文件未通過 OCR／完整性檢查；需人工處理，未送交 Agent。"
                     ),
                 )
             outcomes.append({
