@@ -140,6 +140,96 @@ def _ensure_schema():
             conn.execute(
                 "create index if not exists classification_runs_doc_id on classification_runs(doc_id, run_id)"
             )
+            conn.execute("""create table if not exists agent_access_authorizations (
+                doc_id text primary key,
+                decision text not null default 'pending'
+                    check(decision in ('pending', 'allowed', 'denied')),
+                actor text not null default '',
+                reason text not null default '',
+                decided_at text,
+                classification_status text not null default 'pending'
+                    check(classification_status in ('pending', 'processing', 'classified', 'error', 'blocked')),
+                classification_detail text not null default '',
+                created_at text not null,
+                updated_at text not null
+            )""")
+            conn.execute("""create table if not exists agent_access_events (
+                event_id integer primary key,
+                doc_id text not null,
+                decision text not null check(decision in ('allow', 'deny')),
+                actor text not null,
+                reason text not null default '',
+                created_at text not null
+            )""")
+            conn.execute(
+                "create index if not exists agent_access_events_doc_id on agent_access_events(doc_id, event_id)"
+            )
+            conn.execute(
+                "create index if not exists agent_access_queue on agent_access_authorizations(decision, classification_status)"
+            )
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute(
+                """insert or ignore into agent_access_authorizations (
+                       doc_id, decision, classification_status, classification_detail, created_at, updated_at
+                   )
+                   select doc_id, 'pending', classification_status, classification_detail, created_at, created_at
+                   from ingested_documents"""
+            )
+            conn.execute(
+                """insert or ignore into agent_access_authorizations (
+                       doc_id, decision, classification_status, created_at, updated_at
+                   )
+                   select doc_id, 'pending',
+                       case when trim(coalesce(recipient, '')) != ''
+                                  or trim(coalesce(sent_to, '')) != ''
+                            then 'classified' else 'pending' end,
+                       ?, ?
+                   from results""",
+                (now, now),
+            )
+            conn.execute("""create table if not exists auth_accounts (
+                account_id text primary key,
+                username text not null collate nocase unique,
+                password_hash text not null,
+                role text not null,
+                person text,
+                active integer not null default 1,
+                created_at text not null,
+                created_by text not null,
+                last_login_at text
+            )""")
+            conn.execute("""create table if not exists auth_sessions (
+                session_hash text primary key,
+                account_id text not null,
+                csrf_hash text not null,
+                created_at integer not null,
+                expires_at integer not null,
+                revoked_at integer,
+                foreign key (account_id) references auth_accounts(account_id)
+            )""")
+            conn.execute(
+                "create index if not exists auth_sessions_account_id on auth_sessions(account_id)"
+            )
+            conn.execute(
+                "create index if not exists auth_sessions_expiry on auth_sessions(expires_at)"
+            )
+            conn.execute("""create table if not exists auth_login_attempts (
+                rate_key text primary key,
+                window_started_at integer not null,
+                failures integer not null
+            )""")
+            conn.execute("""create table if not exists auth_audit_events (
+                audit_id integer primary key,
+                account_id text not null,
+                username text not null,
+                event_type text not null,
+                actor text not null,
+                details text not null,
+                created_at text not null
+            )""")
+            conn.execute(
+                "create index if not exists auth_audit_events_account_id on auth_audit_events(account_id, audit_id)"
+            )
             conn.commit()
             _SCHEMA_READY.add(database)
         except Exception:
@@ -154,6 +244,274 @@ def _connect():
     conn = sqlite3.connect(DB, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def account_count(role: str | None = None) -> int:
+    conn = _connect()
+    try:
+        if role is None:
+            row = conn.execute("select count(*) from auth_accounts").fetchone()
+        else:
+            row = conn.execute(
+                "select count(*) from auth_accounts where role = ?", (role,)
+            ).fetchone()
+        return int(row[0])
+    finally:
+        conn.close()
+
+
+def get_account(username: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "select * from auth_accounts where username = ? collate nocase",
+            (username,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_account_by_id(account_id: str) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "select * from auth_accounts where account_id = ?", (account_id,)
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def create_account(
+    *,
+    account_id: str,
+    username: str,
+    password_hash: str,
+    role: str,
+    person: str | None,
+    created_by: str,
+    require_no_admin: bool = False,
+) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        if require_no_admin and conn.execute(
+            "select 1 from auth_accounts where role = 'admin' limit 1"
+        ).fetchone():
+            raise ValueError("已存在管理員帳號；bootstrap 僅可建立第一個管理員。")
+        conn.execute(
+            """insert into auth_accounts (
+                account_id, username, password_hash, role, person,
+                active, created_at, created_by
+            ) values (?, ?, ?, ?, ?, 1, ?, ?)""",
+            (account_id, username, password_hash, role, person, now, created_by),
+        )
+        conn.commit()
+        return get_account_by_id(account_id) or {}
+    except sqlite3.IntegrityError as error:
+        conn.rollback()
+        raise ValueError("帳號名稱已使用。") from error
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def update_account_password_hash(account_id: str, password_hash: str) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute(
+                "update auth_accounts set password_hash = ? where account_id = ?",
+                (password_hash, account_id),
+            )
+    finally:
+        conn.close()
+
+
+def update_account_last_login(account_id: str, timestamp: str) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute(
+                "update auth_accounts set last_login_at = ? where account_id = ?",
+                (timestamp, account_id),
+            )
+    finally:
+        conn.close()
+
+
+def list_accounts() -> list[dict]:
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """select account_id, username, role, person, active, created_at,
+                      created_by, last_login_at
+               from auth_accounts order by username collate nocase"""
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def create_auth_session(
+    *, session_hash: str, account_id: str, csrf_hash: str, created_at: int, expires_at: int
+) -> None:
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        conn.execute(
+            """delete from auth_sessions
+               where expires_at <= ? or (revoked_at is not null and revoked_at < ?)""",
+            (created_at, created_at - 24 * 60 * 60),
+        )
+        conn.execute(
+            """insert into auth_sessions (
+                session_hash, account_id, csrf_hash, created_at, expires_at
+            ) values (?, ?, ?, ?, ?)""",
+            (session_hash, account_id, csrf_hash, created_at, expires_at),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_auth_session(session_hash: str, now: int) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            """select s.session_hash, s.account_id, s.csrf_hash, s.expires_at,
+                      a.username, a.role, a.person
+               from auth_sessions s
+               join auth_accounts a on a.account_id = s.account_id
+               where s.session_hash = ? and s.revoked_at is null
+                 and s.expires_at > ? and a.active = 1""",
+            (session_hash, now),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def revoke_auth_session(session_hash: str, now: int) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute(
+                """update auth_sessions set revoked_at = ?
+                   where session_hash = ? and revoked_at is null""",
+                (now, session_hash),
+            )
+    finally:
+        conn.close()
+
+
+def reset_account_password(
+    *, account_id: str, password_hash: str, actor: str
+) -> dict:
+    now = datetime.now(timezone.utc)
+    created_at = now.isoformat()
+    revoked_at = int(now.timestamp())
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        account = conn.execute(
+            "select account_id, username from auth_accounts where account_id = ?",
+            (account_id,),
+        ).fetchone()
+        if account is None:
+            raise ValueError("找不到帳號；若尚未建立第一位管理員，請先執行 bootstrap-admin。")
+        conn.execute(
+            "update auth_accounts set password_hash = ? where account_id = ?",
+            (password_hash, account_id),
+        )
+        revoked = conn.execute(
+            """update auth_sessions set revoked_at = ?
+               where account_id = ? and revoked_at is null""",
+            (revoked_at, account_id),
+        )
+        details = f"sessions_revoked={revoked.rowcount}"
+        audit = conn.execute(
+            """insert into auth_audit_events (
+                account_id, username, event_type, actor, details, created_at
+            ) values (?, ?, 'password_reset', ?, ?, ?)""",
+            (account["account_id"], account["username"], actor, details, created_at),
+        )
+        conn.commit()
+        return {
+            "account_id": account["account_id"],
+            "username": account["username"],
+            "sessions_revoked": revoked.rowcount,
+            "audit_id": audit.lastrowid,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def login_rate_limited(rate_keys: tuple[str, ...], now: int, window: int, limit: int) -> bool:
+    conn = _connect()
+    try:
+        for key in rate_keys:
+            row = conn.execute(
+                "select window_started_at, failures from auth_login_attempts where rate_key = ?",
+                (key,),
+            ).fetchone()
+            if row and now - row["window_started_at"] < window and row["failures"] >= limit:
+                return True
+        return False
+    finally:
+        conn.close()
+
+
+def record_login_failure(rate_keys: tuple[str, ...], now: int, window: int) -> None:
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        for key in rate_keys:
+            row = conn.execute(
+                "select window_started_at, failures from auth_login_attempts where rate_key = ?",
+                (key,),
+            ).fetchone()
+            if not row or now - row["window_started_at"] >= window:
+                conn.execute(
+                    """insert into auth_login_attempts (rate_key, window_started_at, failures)
+                       values (?, ?, 1)
+                       on conflict(rate_key) do update set
+                         window_started_at = excluded.window_started_at, failures = 1""",
+                    (key, now),
+                )
+            else:
+                conn.execute(
+                    "update auth_login_attempts set failures = failures + 1 where rate_key = ?",
+                    (key,),
+                )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clear_login_failures(rate_keys: tuple[str, ...]) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            conn.executemany(
+                "delete from auth_login_attempts where rate_key = ?",
+                [(key,) for key in rate_keys],
+            )
+    finally:
+        conn.close()
 
 
 def save(doc_id: str, **values):
@@ -201,14 +559,13 @@ def register_ingested_document(document: dict) -> tuple[dict, bool]:
                     doc_no, date, source, page_count, page_texts, text, ingestion_status,
                     status_detail, classification_status, classification_detail, ai_processing_allowed,
                     review_status, integrity_review_status, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, 'pending', ?, ?)""",
+                    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', 0, 'pending', ?, ?)""",
                 (
                     document["doc_id"], document["sha256"], document["original_filename"],
                     document["stored_path"], document["file_type"], document["subject"],
                     document["issuer"], document["doc_no"], document["date"], document["source"],
                     document["page_count"], json.dumps(document["page_texts"], ensure_ascii=False),
                     document["text"], document["ingestion_status"], document["status_detail"],
-                    int(document["ai_processing_allowed"]),
                     "not_required" if document["ingestion_status"] == "ready" else "pending",
                     now,
                 ),
@@ -217,13 +574,13 @@ def register_ingested_document(document: dict) -> tuple[dict, bool]:
                 "insert into audit_events (doc_id, event_type, actor, details, created_at) values (?, ?, ?, ?, ?)",
                 (document["doc_id"], "received", "system", document["ingestion_status"], now),
             )
-            if document["ai_processing_allowed"]:
-                conn.execute(
-                    """insert into audit_events (doc_id, event_type, actor, details, created_at)
-                       values (?, ?, ?, ?, ?)""",
-                    (document["doc_id"], "ai_processing_cleared", document["clearance_actor"],
-                     "Uploader confirmed this document is permitted for general-agent processing.", now),
-                )
+            conn.execute(
+                """insert or ignore into agent_access_authorizations (
+                       doc_id, decision, actor, reason, decided_at, classification_status,
+                       classification_detail, created_at, updated_at
+                   ) values (?, 'pending', '', '', null, 'pending', '', ?, ?)""",
+                (document["doc_id"], now, now),
+            )
             created = conn.execute(
                 "select * from ingested_documents where doc_id = ?", (document["doc_id"],)
             ).fetchone()
@@ -235,6 +592,219 @@ def register_ingested_document(document: dict) -> tuple[dict, bool]:
         if existing:
             return dict(existing), False
         raise
+    finally:
+        conn.close()
+
+
+def ensure_agent_access_records(documents: list[dict]) -> None:
+    if not documents:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for document in documents:
+        status = document.get("classification_status")
+        if status not in {"pending", "processing", "classified", "error", "blocked"}:
+            status = "classified" if document.get("recipient") or document.get("sent_to") else "pending"
+        rows.append((
+            document["id"],
+            status,
+            document.get("classification_detail") or "",
+            document.get("created_at") or now,
+            now,
+        ))
+    conn = _connect()
+    try:
+        with conn:
+            conn.executemany(
+                """insert or ignore into agent_access_authorizations (
+                       doc_id, decision, classification_status, classification_detail,
+                       created_at, updated_at
+                   ) values (?, 'pending', ?, ?, ?, ?)""",
+                rows,
+            )
+    finally:
+        conn.close()
+
+
+def get_agent_access_records(doc_ids: list[str] | None = None) -> dict[str, dict]:
+    conn = _connect()
+    try:
+        if doc_ids is None:
+            rows = conn.execute("select * from agent_access_authorizations").fetchall()
+        elif not doc_ids:
+            return {}
+        else:
+            placeholders = ",".join("?" for _ in doc_ids)
+            rows = conn.execute(
+                f"select * from agent_access_authorizations where doc_id in ({placeholders})",
+                doc_ids,
+            ).fetchall()
+        return {row["doc_id"]: dict(row) for row in rows}
+    finally:
+        conn.close()
+
+
+def decide_agent_access(
+    doc_ids: list[str],
+    *,
+    decision: str,
+    actor: str,
+    reason: str = "",
+    legacy_readiness: dict[str, bool] | None = None,
+) -> list[dict]:
+    if decision not in {"allow", "deny"}:
+        raise ValueError("decision must be allow or deny")
+    if not doc_ids or len(doc_ids) != len(set(doc_ids)):
+        raise ValueError("doc_ids must be a non-empty list of unique document IDs")
+    legacy_readiness = legacy_readiness or {}
+    reason = reason.strip()
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    changed: set[str] = set()
+    try:
+        conn.execute("begin immediate")
+        for doc_id in doc_ids:
+            ingested = conn.execute(
+                "select * from ingested_documents where doc_id = ?", (doc_id,)
+            ).fetchone()
+            result = conn.execute(
+                "select recipient, sent_to from results where doc_id = ?", (doc_id,)
+            ).fetchone()
+            initial_status = (
+                ingested["classification_status"] if ingested
+                else "classified" if result and (result["recipient"] or result["sent_to"])
+                else "pending"
+            )
+            conn.execute(
+                """insert or ignore into agent_access_authorizations (
+                       doc_id, decision, classification_status, created_at, updated_at
+                   ) values (?, 'pending', ?, ?, ?)""",
+                (doc_id, initial_status, now, now),
+            )
+            current = conn.execute(
+                "select decision from agent_access_authorizations where doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+            normalized_decision = {"allow": "allowed", "deny": "denied"}[decision]
+            if current["decision"] not in {"pending", normalized_decision}:
+                raise ValueError(f"{doc_id} 已有相反的授權決定")
+
+        for doc_id in doc_ids:
+            authorization = conn.execute(
+                "select decision from agent_access_authorizations where doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+            normalized_decision = {"allow": "allowed", "deny": "denied"}[decision]
+            if authorization["decision"] == normalized_decision:
+                continue
+
+            ingested = conn.execute(
+                "select * from ingested_documents where doc_id = ?", (doc_id,)
+            ).fetchone()
+            result = conn.execute(
+                "select recipient, sent_to from results where doc_id = ?", (doc_id,)
+            ).fetchone()
+            is_ready = False
+            detail = ""
+            if decision == "deny":
+                classification_status = "blocked"
+                detail = "使用者拒絕 Agent 讀取；原始公文保留並交由人工處理。"
+            elif ingested:
+                page_texts = json.loads(ingested["page_texts"])
+                is_ready = (
+                    ingested["ingestion_status"] == "ready"
+                    and bool(page_texts)
+                    and all(isinstance(text, str) and text.strip() for text in page_texts)
+                    and len("".join(page_texts).strip()) >= 50
+                )
+                if is_ready and not (result and (result["recipient"] or result["sent_to"])):
+                    classification_status = "pending"
+                elif is_ready:
+                    classification_status = "classified"
+                else:
+                    classification_status = "blocked"
+                    detail = ingested["status_detail"] or (
+                        "文件尚未通過文字及完整性檢查；需人工處理，未送交 Agent。"
+                    )
+            elif result and (result["recipient"] or result["sent_to"]):
+                classification_status = "classified"
+                is_ready = True
+            elif legacy_readiness.get(doc_id, False):
+                classification_status = "pending"
+                is_ready = True
+            else:
+                classification_status = "blocked"
+                detail = "既有公文缺少足夠文字內容；需人工處理，未送交 Agent。"
+
+            conn.execute(
+                """update agent_access_authorizations
+                   set decision = ?, actor = ?, reason = ?, decided_at = ?,
+                       classification_status = ?, classification_detail = ?, updated_at = ?
+                   where doc_id = ? and decision = 'pending'""",
+                ("allowed" if decision == "allow" else "denied", actor, reason, now,
+                 classification_status, detail, now, doc_id),
+            )
+            if ingested:
+                conn.execute(
+                    """update ingested_documents
+                       set ai_processing_allowed = ?, classification_status = ?,
+                           classification_detail = ?
+                       where doc_id = ?""",
+                    (int(decision == "allow" and is_ready), classification_status, detail, doc_id),
+                )
+                conn.execute(
+                    """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                       values (?, ?, ?, ?, ?)""",
+                    (doc_id, f"agent_access_{decision}", actor, reason, now),
+                )
+            conn.execute(
+                """insert into agent_access_events (doc_id, decision, actor, reason, created_at)
+                   values (?, ?, ?, ?, ?)""",
+                (doc_id, decision, actor, reason, now),
+            )
+            changed.add(doc_id)
+
+        records = []
+        for doc_id in doc_ids:
+            row = conn.execute(
+                "select * from agent_access_authorizations where doc_id = ?", (doc_id,)
+            ).fetchone()
+            records.append({**dict(row), "changed": doc_id in changed})
+        conn.commit()
+        return records
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def update_agent_classification_status(doc_id: str, *, classification_status: str, detail: str = ""):
+    allowed = {"pending", "processing", "classified", "error", "blocked"}
+    if classification_status not in allowed:
+        raise ValueError(f"Unknown classification status: {classification_status}")
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute(
+                """update agent_access_authorizations
+                   set classification_status = ?, classification_detail = ?, updated_at = ?
+                   where doc_id = ?""",
+                (classification_status, detail, now, doc_id),
+            )
+            cursor = conn.execute(
+                """update ingested_documents
+                   set classification_status = ?, classification_detail = ?
+                   where doc_id = ?""",
+                (classification_status, detail, doc_id),
+            )
+            if cursor.rowcount:
+                conn.execute(
+                    """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                       values (?, ?, 'system', ?, ?)""",
+                    (doc_id, f"classification_{classification_status}", detail, now),
+                )
     finally:
         conn.close()
 
@@ -253,6 +823,12 @@ def update_ingested_status(doc_id: str, *, classification_status: str, detail: s
                    where doc_id = ?""",
                 (classification_status, detail, doc_id),
             )
+            conn.execute(
+                """update agent_access_authorizations
+                   set classification_status = ?, classification_detail = ?, updated_at = ?
+                   where doc_id = ?""",
+                (classification_status, detail, now, doc_id),
+            )
             if cursor.rowcount:
                 conn.execute(
                     "insert into audit_events (doc_id, event_type, actor, details, created_at) values (?, ?, ?, ?, ?)",
@@ -263,25 +839,133 @@ def update_ingested_status(doc_id: str, *, classification_status: str, detail: s
 
 
 def claim_ingested_classification(doc_id: str) -> bool:
-    """Atomically claim an eligible document so duplicate requests cannot classify it twice."""
+    """Compatibility wrapper for an ingested document's authorized claim."""
+    return claim_authorized_classification(doc_id)
+
+
+def claim_authorized_classification(doc_id: str, *, legacy_ready: bool = False) -> bool:
+    """Atomically claim an allowed document so duplicate requests cannot classify it twice."""
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _connect()
+    try:
+        conn.execute("begin immediate")
+        authorization = conn.execute(
+            """select decision, classification_status from agent_access_authorizations
+               where doc_id = ?""",
+            (doc_id,),
+        ).fetchone()
+        if not authorization or authorization["decision"] != "allowed":
+            return False
+        ingested = conn.execute(
+            """select ingestion_status, ai_processing_allowed from ingested_documents
+               where doc_id = ?""",
+            (doc_id,),
+        ).fetchone()
+        if ingested:
+            if ingested["ingestion_status"] != "ready" or not ingested["ai_processing_allowed"]:
+                return False
+        elif not legacy_ready:
+            return False
+        if authorization["classification_status"] not in {"pending", "error", "blocked"}:
+            return False
+
+        updated = conn.execute(
+            """update agent_access_authorizations
+               set classification_status = 'processing', classification_detail = '', updated_at = ?
+               where doc_id = ? and decision = 'allowed'
+                 and classification_status in ('pending', 'error', 'blocked')""",
+            (now, doc_id),
+        )
+        if not updated.rowcount:
+            return False
+        if ingested:
+            conn.execute(
+                """update ingested_documents
+                   set classification_status = 'processing', classification_detail = ''
+                   where doc_id = ?""",
+                (doc_id,),
+            )
+            conn.execute(
+                """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                   values (?, 'classification_processing', 'system', '', ?)""",
+                (doc_id, now),
+            )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def block_unapproved_pending_classifications() -> int:
     now = datetime.now(timezone.utc).isoformat()
     conn = _connect()
     try:
         with conn:
-            cursor = conn.execute(
-                """update ingested_documents
-                   set classification_status = 'processing', classification_detail = ''
-                   where doc_id = ? and ingestion_status = 'ready' and ai_processing_allowed = 1
-                   and classification_status in ('pending', 'error', 'classified', 'blocked')""",
-                (doc_id,),
-            )
-            if cursor.rowcount:
-                conn.execute(
-                    "insert into audit_events (doc_id, event_type, actor, details, created_at) values (?, ?, ?, ?, ?)",
-                    (doc_id, "classification_processing", "system", "", now),
+            conn.execute("begin immediate")
+            rows = conn.execute(
+                """select doc_id, ingestion_status, ai_processing_allowed
+                   from ingested_documents
+                   where classification_status = 'pending'
+                     and (ingestion_status != 'ready' or ai_processing_allowed = 0)"""
+            ).fetchall()
+            if not rows:
+                return 0
+            changed = 0
+            for row in rows:
+                reason = (
+                    "等待授權人員確認此完整文件非密件／非限制資料，並同意傳送至設定的 MODEL_URL。"
+                    if row["ingestion_status"] == "ready"
+                    else "文件尚未通過 OCR／完整性檢查；需人工處理後才能送一般 Agent。"
                 )
-                return True
-            return False
+                cursor = conn.execute(
+                    """update ingested_documents
+                       set classification_status = 'blocked', classification_detail = ?
+                       where doc_id = ? and classification_status = 'pending'""",
+                    (reason, row["doc_id"]),
+                )
+                if cursor.rowcount:
+                    conn.execute(
+                        """update agent_access_authorizations
+                           set classification_status = 'blocked', classification_detail = ?, updated_at = ?
+                           where doc_id = ?""",
+                        (reason, now, row["doc_id"]),
+                    )
+                    conn.execute(
+                        """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                           values (?, 'classification_blocked', 'system', ?, ?)""",
+                        (row["doc_id"], reason, now),
+                    )
+                    changed += 1
+            return changed
+    finally:
+        conn.close()
+
+
+def pending_ingested_classification_ids() -> list[str]:
+    return pending_authorized_classification_ids(ingested_only=True)
+
+
+def pending_authorized_classification_ids(*, ingested_only: bool = False) -> list[str]:
+    conn = _connect()
+    try:
+        if ingested_only:
+            rows = conn.execute(
+                """select a.doc_id from agent_access_authorizations a
+                   join ingested_documents i on i.doc_id = a.doc_id
+                   where a.decision = 'allowed' and a.classification_status = 'pending'
+                     and i.ingestion_status = 'ready' and i.ai_processing_allowed = 1
+                   order by a.created_at, a.doc_id"""
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """select doc_id from agent_access_authorizations
+                   where decision = 'allowed' and classification_status = 'pending'
+                   order by created_at, doc_id"""
+            ).fetchall()
+        return [row["doc_id"] for row in rows]
     finally:
         conn.close()
 
@@ -295,11 +979,15 @@ def clear_ingested_for_ai(doc_id: str, *, actor: str, reason: str):
         with conn:
             cursor = conn.execute(
                 """update ingested_documents set ai_processing_allowed = 1
-                   where doc_id = ? and ingestion_status = 'ready'""",
-                (doc_id,),
+                   where doc_id = ? and ingestion_status = 'ready'
+                     and exists (
+                         select 1 from agent_access_authorizations
+                         where doc_id = ? and decision = 'allowed'
+                     )""",
+                (doc_id, doc_id),
             )
             if not cursor.rowcount:
-                raise ValueError("document is missing or has not passed integrity checks")
+                raise ValueError("document must be explicitly allowed in the Agent authorization queue")
             conn.execute(
                 """insert into audit_events (doc_id, event_type, actor, details, created_at)
                    values (?, ?, ?, ?, ?)""",
@@ -317,9 +1005,16 @@ def recover_abandoned_classifications():
     try:
         with conn:
             rows = conn.execute(
-                "select doc_id from ingested_documents where classification_status = 'processing'"
+                """select doc_id from agent_access_authorizations
+                   where classification_status = 'processing'"""
             ).fetchall()
             if rows:
+                conn.execute(
+                    """update agent_access_authorizations
+                       set classification_status = 'error', classification_detail = ?, updated_at = ?
+                       where classification_status = 'processing'""",
+                    (detail, now),
+                )
                 conn.execute(
                     """update ingested_documents
                        set classification_status = 'error', classification_detail = ?
@@ -463,6 +1158,10 @@ def all_docs() -> list[dict]:
     try:
         results = {r["doc_id"]: dict(r) for r in conn.execute("select * from results")}
         ingested = [dict(r) for r in conn.execute("select * from ingested_documents order by created_at, doc_id")]
+        authorizations = {
+            row["doc_id"]: dict(row)
+            for row in conn.execute("select * from agent_access_authorizations")
+        }
     finally:
         conn.close()
     empty = dict.fromkeys(["recipient", "topic", "action", "reason", "steps", "sent_to"])
@@ -477,6 +1176,14 @@ def all_docs() -> list[dict]:
             **empty, **results.get(doc_id, {}),
         }
         doc["steps"] = json.loads(doc["steps"]) if doc["steps"] else []
+        authorization = authorizations.get(doc_id)
+        doc["agent_access_decision"] = authorization["decision"] if authorization else "pending"
+        doc["classification_status"] = (
+            authorization["classification_status"] if authorization
+            else "classified" if doc.get("recipient") or doc.get("sent_to")
+            else "pending"
+        )
+        doc["classification_detail"] = authorization["classification_detail"] if authorization else ""
         docs.append(doc)
     for row in ingested:
         row["page_texts"] = json.loads(row["page_texts"])
@@ -495,6 +1202,11 @@ def all_docs() -> list[dict]:
             **results.get(row["doc_id"], {}),
         })
         row["steps"] = json.loads(row["steps"]) if row["steps"] else []
+        authorization = authorizations.get(row["doc_id"])
+        row["agent_access_decision"] = authorization["decision"] if authorization else "pending"
+        if authorization:
+            row["classification_status"] = authorization["classification_status"]
+            row["classification_detail"] = authorization["classification_detail"]
         docs.append(row)
     return docs
 

@@ -20,6 +20,7 @@
 
   header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:.25rem 1rem;
            padding:.9rem 1.5rem; border-bottom:1px solid var(--line); }
+  #auth-controls { display:flex; align-items:center; gap:.5rem; }
   #message { padding:.6rem 1.5rem; background:var(--soft); border-bottom:1px solid var(--line); }
   #message.error { background:#fbeceb; } #message:empty { display:none; }
   main { flex:1; min-height:0; display:grid; grid-template-columns:13rem 21rem minmax(0,1fr); }
@@ -37,7 +38,11 @@
   #dropzone.dragging { background:var(--soft); border-color:var(--accent); }
   #upload-input { display:none; }
   #review-reason { width:100%; min-height:4rem; margin:.5rem 0; }
-  #allow-ai-note { max-width:32rem; font-size:.8rem; }
+  .processing-warning { max-width:40rem; }
+  .authorization-actions { display:grid; gap:.6rem; padding:.75rem; margin-bottom:1rem;
+                          border:1px solid var(--line); border-radius:8px; }
+  .authorization-card h3 { margin:.5rem 0; }
+  .authorization-reason { display:grid; gap:.25rem; font-size:.85rem; }
   .scan-dialog { position:fixed; inset:0; z-index:5; display:grid; place-items:center; padding:1rem; background:#0008; }
   .scan-dialog[hidden] { display:none; }
   .scan-sheet { width:min(58rem,100%); max-height:92vh; overflow:auto; background:#fff; border-radius:12px; padding:1rem; }
@@ -47,6 +52,7 @@
   .scan-page { display:grid; grid-template-columns:minmax(8rem,14rem) minmax(0,1fr); gap:.75rem; border:1px solid var(--line); border-radius:8px; padding:.75rem; }
   .scan-preview { display:grid; place-items:center; min-height:8rem; overflow:hidden; background:#eee; }
   .scan-preview img { max-width:100%; max-height:16rem; object-fit:contain; }
+  .page-preview { display:block; max-width:100%; max-height:70vh; margin:.5rem auto; object-fit:contain; background:#eee; }
   .scan-crops { display:grid; grid-template-columns:repeat(2,minmax(8rem,1fr)); gap:.25rem .75rem; }
   .scan-crops label { display:grid; grid-template-columns:auto 1fr 2rem; align-items:center; gap:.3rem; font-size:.8rem; }
   .scan-crops input { padding:0; }
@@ -79,7 +85,8 @@
 <body>
 <header>
   <h1>校園公文整理助手</h1>
-  <p class="muted">Agent 練習版｜公文是真的，人員是模擬的</p>
+  <p class="muted">Agent 練習版｜依本機帳號角色授權</p>
+  <div id="auth-controls" aria-live="polite"></div>
 </header>
 <p id="message" role="status"></p>
 <main>
@@ -97,7 +104,7 @@
 <div id="scan-dialog" class="scan-dialog" hidden role="dialog" aria-modal="true" aria-labelledby="scan-title">
   <section class="scan-sheet">
     <h2 id="scan-title">掃描與整理多頁文件</h2>
-    <p class="muted">可用相機拍攝或加入本機 JPEG／PNG 影像；相機需 HTTPS 或 localhost，並由瀏覽器詢問相機權限。頁面只在按「產生 PDF 並匯入」後送到本機伺服器；取消會捨棄暫存頁面。</p>
+    <p class="muted">可用相機拍攝或加入本機 JPEG／PNG 影像；相機需 HTTPS 或 localhost，並由瀏覽器詢問相機權限。最多 100 頁、每頁 40 百萬像素、整批 100 百萬像素、每張 20 MB、輸出 PDF 20 MB。頁面只在按「產生 PDF 並匯入」後送到本機伺服器；取消會捨棄暫存頁面。</p>
     <div class="scan-camera">
       <video id="scan-video" playsinline muted hidden></video>
       <div class="row">
@@ -117,7 +124,11 @@
 <script>
 const CLERK = "文書組長";
 const $ = (s) => document.querySelector(s);
-let docs = [], people = [], person = CLERK, docId = null, busy = false, query = "", queueFilter = "all";
+let docs = [], people = [], groups = [], person = CLERK, docId = null, selectedUnit = null;
+let busy = false, query = "", queueFilter = "all", modelUrl = "", statusTimer = null, statusRequest = false;
+let viewMode = "units", authorizationQueue = [], selectedAuthorizationIds = new Set();
+let authorizationReason = "";
+let currentUser = null, askPerson = null;
 const answers = {};  // 每個人的問答，重新整理就清空
 
 // 一律用文字節點放內容，公文裡就算有 HTML 也不會被執行
@@ -128,10 +139,23 @@ function el(tag, props = {}, ...children) {
 }
 
 async function api(path, body) {
+  const headers = {};
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    if (path !== "/api/auth/login") {
+      const csrf = document.cookie.split("; ").find((cookie) => cookie.startsWith("local_account_csrf="));
+      if (csrf) headers["X-CSRF-Token"] = decodeURIComponent(csrf.slice("local_account_csrf=".length));
+    }
+  }
   const res = await fetch(path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    method: "POST", headers, body: JSON.stringify(body),
   }).catch(() => { throw new Error("連不到後端，請確認 app.py 有啟動"); });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && currentUser) {
+    clearAccountView();
+    drawAuthControls();
+    draw();
+  }
   if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : `發生錯誤 ${res.status}`);
   return data;
 }
@@ -139,6 +163,101 @@ async function api(path, body) {
 function say(text, error = false) {
   $("#message").textContent = text;
   $("#message").className = error ? "error" : "";
+}
+
+function clearAccountView() {
+  currentUser = null;
+  docs = [];
+  people = [];
+  groups = [];
+  authorizationQueue = [];
+  selectedAuthorizationIds.clear();
+  authorizationReason = "";
+  person = CLERK;
+  selectedUnit = null;
+  viewMode = "units";
+  docId = null;
+  for (const key of Object.keys(answers)) delete answers[key];
+}
+
+function drawAuthControls() {
+  const controls = $("#auth-controls");
+  if (currentUser) {
+    const roleLabel = { admin: "管理員", clerk: "文書人員", teacher: "收件人" }[currentUser.role] ?? currentUser.role;
+    return controls.replaceChildren(
+      el("span", { className: "muted", textContent: `${currentUser.username}｜${roleLabel}` }),
+      el("button", { textContent: "登出", onclick: () => logoutAccount() }),
+    );
+  }
+  const username = el("input", { name: "username", autocomplete: "username", required: true,
+    ariaLabel: "帳號", placeholder: "帳號" });
+  const password = el("input", { name: "password", type: "password", autocomplete: "current-password",
+    required: true, ariaLabel: "密碼", placeholder: "密碼" });
+  const form = el("form", { className: "row" }, username, password,
+    el("button", { className: "main", textContent: "登入" }));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const submit = form.querySelector("button");
+    const secret = password.value;
+    password.value = "";
+    submit.disabled = true;
+    try {
+      await api("/api/auth/login", { username: username.value, password: secret });
+      await initializeApp();
+    } catch (error) {
+      say(error.message, true);
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  controls.replaceChildren(form);
+}
+
+async function initializeApp() {
+  try {
+    const status = await api("/api/auth/status");
+    currentUser = status.authenticated ? status : null;
+    drawAuthControls();
+    if (currentUser) {
+      ({ docs, people, groups } = await api("/api/data"));
+      person = currentUser.role === "teacher" ? currentUser.person : CLERK;
+      selectedUnit = null;
+      modelUrl = currentUser.role === "teacher" ? "" : (await api("/api/model-info")).model_url;
+      authorizationQueue = currentUser.role === "teacher"
+        ? []
+        : (await api("/api/agent-authorizations")).items;
+      if (!people.includes(askPerson)) askPerson = people[0] ?? null;
+      say("");
+    } else {
+      docs = [];
+      people = [];
+      groups = [];
+      authorizationQueue = [];
+      selectedAuthorizationIds.clear();
+      selectedUnit = null;
+      viewMode = "units";
+      modelUrl = "";
+      person = CLERK;
+      docId = null;
+      say("");
+    }
+    draw();
+    startStatusPolling();
+  } catch (error) {
+    say(error.message, true);
+  }
+}
+
+async function logoutAccount() {
+  try {
+    await api("/api/auth/logout", {});
+    clearAccountView();
+    drawAuthControls();
+    draw();
+    say("已登出；公文資料已從畫面清除。");
+  } catch (error) {
+    say(error.message, true);
+  }
 }
 
 // 執行一件要等的事：期間按鈕停用，失敗就顯示原因
@@ -151,7 +270,35 @@ async function run(work) {
 const update = (doc) => { docs = docs.map((d) => (d.id === doc.id ? doc : d)); };
 const waiting = () => docs.filter((d) => !d.sent_to);
 const received = (name) => docs.filter((d) => d.sent_to === name);
-const readyForAssignment = (d) => !d.ingestion_status || d.ingestion_status === "ready";
+
+function selectUnit(unit) {
+  viewMode = "units";
+  selectedUnit = unit;
+  docId = null;
+  draw();
+}
+
+function startStatusPolling() {
+  if (statusTimer) return;
+  statusTimer = window.setInterval(async () => {
+    if (!currentUser || busy || statusRequest || document.hidden) return;
+    statusRequest = true;
+    try {
+      const latest = await api("/api/classification-status");
+      const byId = new Map(latest.docs.map((d) => [d.id, d]));
+      docs = docs.map((d) => ({ ...d, ...(byId.get(d.id) ?? {}) }));
+      groups = latest.groups;
+      if (currentUser.role !== "teacher") {
+        authorizationQueue = (await api("/api/agent-authorizations")).items;
+      }
+      draw();
+    } catch (error) {
+      if (currentUser) say(error.message, true);
+    } finally {
+      statusRequest = false;
+    }
+  }, 3000);
+}
 
 async function uploadFiles(files) {
   if (!files.length || busy) return false;
@@ -159,11 +306,14 @@ async function uploadFiles(files) {
   await run(async () => {
     const body = new FormData();
     for (const file of files) body.append("files", file);
-    body.append("allow_ai", String($("#allow-ai").checked));
-    const response = await fetch("/api/ingest", { method: "POST", body });
+    const csrf = document.cookie.split("; ").find((cookie) => cookie.startsWith("local_account_csrf="));
+    const headers = csrf ? { "X-CSRF-Token": decodeURIComponent(csrf.slice("local_account_csrf=".length)) } : {};
+    const response = await fetch("/api/ingest", { method: "POST", headers, body });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(result.detail || `匯入失敗 ${response.status}`);
     docs = result.items;
+    groups = result.groups;
+    authorizationQueue = (await api("/api/agent-authorizations")).items;
     draw();
     accepted = result.documents.some((item) => item.id);
     const summary = result.documents.map((item) => item.error
@@ -176,6 +326,8 @@ async function uploadFiles(files) {
 
 const MAX_SCAN_PAGES = 100;
 const MAX_SCAN_PDF_BYTES = 20 * 1024 * 1024;
+const MAX_SCAN_PAGE_PIXELS = 40_000_000;
+const MAX_SCAN_TOTAL_PIXELS = 100_000_000;
 let scanPages = [], scanStream = null, scanGeneration = 0, scanWorking = false, scanUploading = false;
 
 function closeScanEditor() {
@@ -228,6 +380,10 @@ function renderScanPages() {
   const list = $("#scan-pages");
   list.replaceChildren(...scanPages.map((page, index) => {
     const image = el("img", { src: page.previewUrl, alt: `第 ${index + 1} 頁預覽` });
+    image.onerror = () => image.replaceWith(el("p", {
+      className: "muted",
+      textContent: `第 ${index + 1} 頁無法預覽；請移除後改用有效的 JPEG 或 PNG。`,
+    }));
     const applyPreview = () => {
       image.style.transform = `rotate(${page.rotation}deg)`;
       image.style.clipPath = `inset(${page.crop.top}% ${page.crop.right}% ${page.crop.bottom}% ${page.crop.left}%)`;
@@ -257,6 +413,12 @@ function renderScanPages() {
           onclick: () => { page.rotation = (page.rotation + 270) % 360; applyPreview(); } }),
         el("button", { type: "button", textContent: "順時針旋轉", disabled: scanWorking,
           onclick: () => { page.rotation = (page.rotation + 90) % 360; applyPreview(); } }),
+        el("button", { type: "button", textContent: "還原本頁", disabled: scanWorking,
+          onclick: () => {
+            page.rotation = 0;
+            page.crop = { left: 0, right: 0, top: 0, bottom: 0 };
+            renderScanPages();
+          } }),
         el("button", { type: "button", textContent: "移除", disabled: scanWorking,
           onclick: () => { URL.revokeObjectURL(page.previewUrl); scanPages.splice(index, 1); renderScanPages(); } })),
       cropControls);
@@ -265,7 +427,46 @@ function renderScanPages() {
   updateScanPageCount();
 }
 
-function addScanImages(files) {
+async function scanImageDimensions(file) {
+  const headerSize = file.type.toLowerCase() === "image/png" ? 24 : file.size;
+  const header = new Uint8Array(await file.slice(0, headerSize).arrayBuffer());
+  if (file.type.toLowerCase() === "image/png") {
+    const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if (header.length < 24 || !signature.every((byte, index) => header[index] === byte)) {
+      throw new Error("PNG 標頭無效。");
+    }
+    const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
+    return { width: view.getUint32(16), height: view.getUint32(20) };
+  }
+  if (file.type.toLowerCase() !== "image/jpeg" || header[0] !== 0xff || header[1] !== 0xd8) {
+    throw new Error("只支援有效的 JPEG 或 PNG 影像。");
+  }
+
+  const frameMarkers = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
+  let offset = 2;
+  while (offset + 3 < header.length) {
+    if (header[offset] !== 0xff) { offset++; continue; }
+    while (header[offset] === 0xff) offset++;
+    const marker = header[offset++];
+    if (marker === 0xda || marker === 0xd9) break;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 1 >= header.length) break;
+    const length = (header[offset] << 8) | header[offset + 1];
+    if (length < 2 || offset + length > header.length) break;
+    if (frameMarkers.has(marker)) {
+      if (length < 7) break;
+      return {
+        height: (header[offset + 3] << 8) | header[offset + 4],
+        width: (header[offset + 5] << 8) | header[offset + 6],
+      };
+    }
+    offset += length;
+  }
+  throw new Error("無法讀取 JPEG 尺寸或影像標頭不完整。");
+}
+
+async function addScanImages(files) {
+  const generation = scanGeneration;
   const acceptedTypes = new Set(["image/jpeg", "image/png"]);
   const candidates = [...files].filter((file) => acceptedTypes.has(file.type.toLowerCase()));
   if (candidates.length !== files.length) say("掃描編輯器只支援 JPEG 或 PNG 影像頁面。", true);
@@ -273,12 +474,29 @@ function addScanImages(files) {
     say(`掃描頁數最多 ${MAX_SCAN_PAGES} 頁。`, true);
     return;
   }
+  let totalPixels = scanPages.reduce((total, page) => total + page.sourcePixels, 0);
   for (const file of candidates) {
     if (!file.size) { say(`${file.name} 是空檔，已略過。`, true); continue; }
     if (file.size > MAX_SCAN_PDF_BYTES) { say(`${file.name} 超過 20 MB，已略過。`, true); continue; }
-    scanPages.push({ blob: file, filename: file.name, previewUrl: URL.createObjectURL(file),
-      rotation: 0, crop: { left: 0, right: 0, top: 0, bottom: 0 } });
+    try {
+      const { width, height } = await scanImageDimensions(file);
+      if (generation !== scanGeneration) return;
+      const sourcePixels = width * height;
+      if (!width || !height || sourcePixels > MAX_SCAN_PAGE_PIXELS) {
+        throw new Error(`超過每頁 ${MAX_SCAN_PAGE_PIXELS.toLocaleString()} 像素上限。`);
+      }
+      if (totalPixels + sourcePixels > MAX_SCAN_TOTAL_PIXELS) {
+        throw new Error(`超過整批 ${MAX_SCAN_TOTAL_PIXELS.toLocaleString()} 像素上限。`);
+      }
+      totalPixels += sourcePixels;
+      scanPages.push({ blob: file, filename: file.name, sourcePixels, previewUrl: URL.createObjectURL(file),
+        rotation: 0, crop: { left: 0, right: 0, top: 0, bottom: 0 } });
+    } catch (error) {
+      if (generation !== scanGeneration) return;
+      say(`${file.name}：${error.message}`, true);
+    }
   }
+  if (generation !== scanGeneration) return;
   renderScanPages();
 }
 
@@ -293,7 +511,7 @@ async function captureScanPage() {
   canvas.getContext("2d").drawImage(video, 0, 0);
   const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .9));
   if (!blob) return say("無法擷取相機影像。", true);
-  addScanImages([new File([blob], `scan-page-${scanPages.length + 1}.jpg`, { type: "image/jpeg" })]);
+  await addScanImages([new File([blob], `scan-page-${scanPages.length + 1}.jpg`, { type: "image/jpeg" })]);
 }
 
 async function startScanCamera() {
@@ -327,30 +545,42 @@ async function startScanCamera() {
 
 async function renderScanCanvas(page) {
   let bitmap;
+  const pageNumber = scanPages.indexOf(page) + 1;
   try { bitmap = await createImageBitmap(page.blob); }
-  catch { throw new Error(`無法讀取第 ${scanPages.indexOf(page) + 1} 頁影像；請確認是有效的 JPEG 或 PNG。`); }
-  const sourceX = Math.floor(bitmap.width * page.crop.left / 100);
-  const sourceY = Math.floor(bitmap.height * page.crop.top / 100);
-  const sourceWidth = Math.max(1, bitmap.width - sourceX - Math.floor(bitmap.width * page.crop.right / 100));
-  const sourceHeight = Math.max(1, bitmap.height - sourceY - Math.floor(bitmap.height * page.crop.bottom / 100));
-  const scale = Math.min(1, 2400 / Math.max(sourceWidth, sourceHeight));
-  const drawWidth = Math.max(1, Math.round(sourceWidth * scale));
-  const drawHeight = Math.max(1, Math.round(sourceHeight * scale));
-  const sideways = page.rotation % 180 !== 0;
-  const canvas = document.createElement("canvas");
-  canvas.width = sideways ? drawHeight : drawWidth;
-  canvas.height = sideways ? drawWidth : drawHeight;
-  const context = canvas.getContext("2d");
-  context.fillStyle = "#fff";
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  context.translate(canvas.width / 2, canvas.height / 2);
-  context.rotate(page.rotation * Math.PI / 180);
-  context.drawImage(bitmap, sourceX, sourceY, sourceWidth, sourceHeight,
-    -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
-  bitmap.close();
-  const jpeg = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .88));
-  if (!jpeg) throw new Error(`無法產生第 ${scanPages.indexOf(page) + 1} 頁影像`);
-  return { width: canvas.width, height: canvas.height, bytes: new Uint8Array(await jpeg.arrayBuffer()) };
+  catch { throw new Error(`無法讀取第 ${pageNumber} 頁影像；請確認是有效的 JPEG 或 PNG。`); }
+  try {
+    const sourcePixels = bitmap.width * bitmap.height;
+    if (!bitmap.width || !bitmap.height || sourcePixels > MAX_SCAN_PAGE_PIXELS) {
+      throw new Error(`第 ${pageNumber} 頁超過 ${MAX_SCAN_PAGE_PIXELS.toLocaleString()} 像素上限。`);
+    }
+    const sourceX = Math.floor(bitmap.width * page.crop.left / 100);
+    const sourceY = Math.floor(bitmap.height * page.crop.top / 100);
+    const sourceWidth = Math.max(1, bitmap.width - sourceX - Math.floor(bitmap.width * page.crop.right / 100));
+    const sourceHeight = Math.max(1, bitmap.height - sourceY - Math.floor(bitmap.height * page.crop.bottom / 100));
+    const scale = Math.min(1, 2400 / Math.max(sourceWidth, sourceHeight));
+    const drawWidth = Math.max(1, Math.round(sourceWidth * scale));
+    const drawHeight = Math.max(1, Math.round(sourceHeight * scale));
+    const sideways = page.rotation % 180 !== 0;
+    const canvas = document.createElement("canvas");
+    canvas.width = sideways ? drawHeight : drawWidth;
+    canvas.height = sideways ? drawWidth : drawHeight;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error(`無法建立第 ${pageNumber} 頁的影像畫布。`);
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.translate(canvas.width / 2, canvas.height / 2);
+    context.rotate(page.rotation * Math.PI / 180);
+    context.drawImage(bitmap, sourceX, sourceY, sourceWidth, sourceHeight,
+      -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
+    const jpeg = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", .88));
+    if (!jpeg) throw new Error(`無法產生第 ${pageNumber} 頁影像。`);
+    return {
+      width: canvas.width, height: canvas.height,
+      sourcePixels, bytes: new Uint8Array(await jpeg.arrayBuffer()),
+    };
+  } finally {
+    bitmap.close();
+  }
 }
 
 function createImagePdf(pages) {
@@ -394,13 +624,17 @@ async function submitScanPages() {
   renderScanPages();
   try {
     const renderedPages = [];
-    let imageBytes = 0;
+    let imageBytes = 0, sourcePixels = 0;
     for (const [index, page] of pages.entries()) {
       if (generation !== scanGeneration) return;
       say(`整理掃描頁面 ${index + 1}/${pages.length}…`);
       const rendered = await renderScanCanvas(page);
       if (generation !== scanGeneration) return;
       imageBytes += rendered.bytes.length;
+      sourcePixels += rendered.sourcePixels;
+      if (sourcePixels > MAX_SCAN_TOTAL_PIXELS) {
+        throw new Error(`掃描頁面總像素超過 ${MAX_SCAN_TOTAL_PIXELS.toLocaleString()} 上限，請減少頁數或影像尺寸。`);
+      }
       if (imageBytes > MAX_SCAN_PDF_BYTES) throw new Error("掃描影像總量超過 20 MB，請減少頁數或改用較小影像。");
       renderedPages.push(rendered);
     }
@@ -443,10 +677,10 @@ function setupDropzone() {
 function setupScanEditor() {
   $("#scan-start-camera").onclick = () => startScanCamera();
   $("#scan-capture").onclick = () => captureScanPage().catch((error) => say(error.message, true));
-  $("#scan-file-input").onchange = (event) => {
+  $("#scan-file-input").onchange = async (event) => {
     const files = [...event.target.files];
     event.target.value = "";
-    addScanImages(files);
+    await addScanImages(files);
   };
   $("#scan-cancel").onclick = closeScanEditor;
   $("#scan-submit").onclick = () => submitScanPages();
@@ -458,13 +692,9 @@ function setupScanEditor() {
   });
 }
 
-const classify = (list) => run(async () => {
-  for (const [i, d] of list.entries()) {
-    say(`Agent 處理中 ${i + 1}/${list.length}：${d.subject}`);
-    update(await api(`/api/docs/${d.id}/assign`, {}));
-    draw();
-  }
-  say(`完成，共 ${list.length} 份。請看過再傳送。`);
+const retryClassification = (d) => run(async () => {
+  update(await api(`/api/docs/${d.id}/assign`, {}));
+  say("已重新排入背景初分；可在狀態更新後檢視建議。");
 });
 
 function reviewDocument(d, decision) {
@@ -487,36 +717,156 @@ function reviewIntegrity(d, decision) {
   });
 }
 
-function classifyAfterClearance(d) {
-  const reason = $("#review-reason").value.trim();
-  if (!reason) return say("請說明為何確認此文件可送一般 Agent 處理", true);
+function submitAgentAuthorization(docIds, decision) {
+  const reason = ($("#agent-access-reason")?.value ?? authorizationReason).trim();
+  if (!docIds.length || busy) return;
   return run(async () => {
-    update(await api(`/api/docs/${d.id}/classify`, { reason }));
-    say("已完成授權後初分");
+    const result = await api("/api/agent-authorizations", { doc_ids: docIds, decision, reason });
+    authorizationReason = "";
+    authorizationQueue = result.items;
+    ({ docs, groups } = await api("/api/data"));
+    selectedAuthorizationIds = new Set(
+      [...selectedAuthorizationIds].filter((id) => authorizationQueue.some((item) => item.id === id)),
+    );
+    const blocked = result.decisions.filter((item) => item.classification_status === "blocked").length;
+    say(decision === "deny"
+      ? `已拒絕 ${result.decisions.length} 份公文送交 Agent；原檔保留並列入人工處理。`
+      : `已記錄 ${result.decisions.length} 份公文的讀取授權；${blocked} 份未通過完整性檢查，留在人工處理。`);
   });
 }
 
+function drawAuthorizationQueue() {
+  const pendingIds = new Set(authorizationQueue.map((item) => item.id));
+  selectedAuthorizationIds = new Set(
+    [...selectedAuthorizationIds].filter((id) => pendingIds.has(id)),
+  );
+  const selectedIds = [...selectedAuthorizationIds];
+  const selector = (item) => {
+    const checkbox = el("input", {
+      type: "checkbox",
+      checked: selectedAuthorizationIds.has(item.id),
+      ariaLabel: `選取 ${item.id} ${item.subject}`,
+      onchange: (event) => {
+        if (event.target.checked) selectedAuthorizationIds.add(item.id);
+        else selectedAuthorizationIds.delete(item.id);
+        drawAuthorizationQueue();
+      },
+    });
+    return el("article", { className: "box authorization-card" },
+      el("label", { className: "row" }, checkbox, "選取此公文"),
+      el("h3", { textContent: `${item.id}｜${item.subject}` }),
+      el("p", { className: "muted", textContent: `來源：${item.source}；狀態：${item.status}` }),
+      item.classification_detail &&
+        el("p", { className: "muted", textContent: item.classification_detail }),
+      item.has_existing_result &&
+        el("p", { className: "muted", textContent: "此筆已有既存建議或分派；允許後不會重複送出初分。" }),
+      el("div", { className: "row" },
+        el("button", {
+          textContent: "允許 Agent 讀取",
+          disabled: busy,
+          onclick: () => submitAgentAuthorization([item.id], "allow"),
+        }),
+        el("button", {
+          textContent: "拒絕／機密，不給 Agent",
+          disabled: busy,
+          onclick: () => submitAgentAuthorization([item.id], "deny"),
+        })));
+  };
+  $("#list").replaceChildren(
+    el("div", { className: "authorization-actions" },
+      el("strong", { textContent: `待授權公文 ${authorizationQueue.length}` }),
+      el("label", { className: "row" },
+        el("input", { type: "checkbox", ariaLabel: "全選待授權公文",
+          checked: authorizationQueue.length > 0 && selectedIds.length === authorizationQueue.length,
+          disabled: !authorizationQueue.length || busy,
+          onchange: (event) => {
+            selectedAuthorizationIds = event.target.checked
+              ? new Set(authorizationQueue.map((item) => item.id))
+              : new Set();
+            drawAuthorizationQueue();
+          } }),
+        "全選"),
+      el("label", { className: "authorization-reason" },
+        "授權／拒絕理由（選填）",
+        el("input", { id: "agent-access-reason", type: "text", maxLength: 2000,
+          value: authorizationReason,
+          placeholder: "理由會寫入稽核紀錄",
+          oninput: (event) => { authorizationReason = event.target.value; } })),
+      el("div", { className: "row" },
+        el("button", {
+          textContent: `允許所選 ${selectedIds.length} 份`,
+          disabled: !selectedIds.length || busy,
+          onclick: () => submitAgentAuthorization(selectedIds, "allow"),
+        }),
+        el("button", {
+          textContent: `拒絕／機密所選 ${selectedIds.length} 份`,
+          disabled: !selectedIds.length || busy,
+          onclick: () => submitAgentAuthorization(selectedIds, "deny"),
+        })),
+      el("p", { className: "muted processing-warning",
+        textContent: `允許即表示已確認該文件非密件／非限制資料。只有內容與完整性檢查通過後，才會將全文送至 ${modelUrl || "設定的 MODEL_URL"}；拒絕只封鎖 Agent 讀取，不刪除原檔。` })),
+    ...(authorizationQueue.length
+      ? authorizationQueue.map(selector)
+      : [el("p", { className: "muted", textContent: "目前沒有待授權公文。新增上傳與既有未決公文都會顯示在此頁。" })]));
+  $("#doc").replaceChildren(
+    el("h2", { textContent: "Agent 讀取授權" }),
+    el("p", { className: "muted",
+      textContent: "請逐筆確認允許或拒絕。決策完成後會立即從此待授權清單移除；允許的完整公文會排入背景初分，拒絕的原檔保留並維持人工處理。" }));
+}
+
 function draw() {
-  const person_button = (name, count) =>
-    el("button", { ariaCurrent: String(name === person), onclick: () => { person = name; docId = null; say(""); draw(); } },
-      el("span", { textContent: name }), el("span", { textContent: count }));
-  $("nav").replaceChildren(person_button(CLERK, `待傳 ${waiting().length}`), el("hr"),
-    ...people.map((p) => person_button(p, received(p).length)));
+  const isStaff = currentUser && currentUser.role !== "teacher";
+  $("nav").replaceChildren(!currentUser
+    ? el("p", { className: "muted", textContent: "登入後依帳號權限檢視公文。" })
+    : isStaff
+      ? el("div", {},
+        el("p", { className: "muted", textContent: `${currentUser.role === "admin" ? "管理員" : "文書人員"}｜待處理 ${waiting().length}` }),
+        el("button", { type: "button", ariaCurrent: String(viewMode === "units"),
+          onclick: () => selectUnit(null) }, "單位分組"),
+        el("button", { type: "button", ariaCurrent: String(viewMode === "authorization"),
+          onclick: () => { viewMode = "authorization"; docId = null; draw(); } },
+          "Agent 授權", el("span", { className: "muted", textContent: String(authorizationQueue.length) })),
+        el("hr"),
+        ...(viewMode === "units" ? [
+          el("button", { type: "button", ariaCurrent: String(selectedUnit === null),
+            onclick: () => selectUnit(null) }, "全部公文", el("span", { textContent: String(docs.length) })),
+          ...groups.map((group) => el("button", { type: "button",
+          ariaCurrent: String(selectedUnit === group.unit),
+          onclick: () => selectUnit(group.unit) },
+          el("span", { textContent: group.unit }),
+          el("span", { className: "muted",
+              textContent: `待確認 ${group.awaiting_count}｜已確認 ${group.confirmed_count}` }))),
+        ] : []))
+      : el("p", { className: "muted", textContent: `${person}｜已收 ${received(person).length}` }));
+
+  if (!currentUser) {
+    $("#list").replaceChildren(el("p", { className: "muted", textContent: "請先登入以載入公文。" }));
+    drawDoc();
+    drawAsk();
+    return;
+  }
+
+  if (isStaff && viewMode === "authorization") {
+    drawAuthorizationQueue();
+    drawAsk();
+    return;
+  }
 
   const card = (d) =>
     el("button", { className: "card", ariaCurrent: String(d.id === docId), onclick: () => { docId = d.id; draw(); } },
       el("strong", { textContent: d.subject }),
       el("span", { className: "muted", textContent: `${d.issuer}｜${d.date}` }),
-      person === CLERK && el("span", { className: "muted", textContent:
+      isStaff && el("span", { className: "muted", textContent:
         d.sent_to ? `已傳給${d.sent_to}` :
           d.ingestion_status === "needs_ocr" ? "待 OCR" :
           d.ingestion_status === "incomplete" ? "資料不完整，需檢查" :
-          d.classification_status === "processing" ? "Agent 處理中" :
+          d.classification_status === "processing" ? "排隊／初分中" :
           d.classification_status === "blocked" ? "需人工處理" :
           d.classification_status === "error" ? "初分失敗，可重試" :
+          d.classification_status === "pending" ? "待初分" :
           d.recipient ? `Agent 建議：${d.recipient}` : "還沒處理" }));
 
-  if (person === CLERK) {
+  if (isStaff) {
     const matches = (d) => {
       const text = `${d.id} ${d.subject} ${d.issuer} ${d.original_filename ?? ""} ${d.date} ${d.recipient ?? ""} ${d.sent_to ?? ""}`.toLocaleLowerCase();
       const filterMatch = queueFilter === "all" ||
@@ -530,29 +880,28 @@ function draw() {
         (queueFilter === "sent" && d.sent_to);
       return filterMatch && text.includes(query.toLocaleLowerCase());
     };
-    const visible = docs.filter(matches).filter((d) => !d.sent_to);
-    const todo = waiting().filter((d) => !d.recipient && readyForAssignment(d)
-      && d.classification_status !== "processing" && (!d.ingestion_status || d.ai_processing_allowed));
-    const sent = docs.filter((d) => d.sent_to).filter(matches);
+    const inSelectedUnit = (d) => selectedUnit === null ||
+      d.sent_to === selectedUnit || (!d.sent_to && d.recipient === selectedUnit);
+    const visible = docs.filter(matches).filter((d) => !d.sent_to && inSelectedUnit(d));
+    const sent = docs.filter((d) => d.sent_to).filter(matches).filter(inSelectedUnit);
     const queueSelect = el("select", { ariaLabel: "篩選收文狀態",
       onchange: (e) => { queueFilter = e.target.value; draw(); } },
       ...[["all", "所有收文"], ["awaiting", "待處理"], ["suggested", "有初分建議"], ["processing", "Agent 處理中"], ["failed", "初分失敗"], ["needs_ocr", "待 OCR"], ["incomplete", "不完整"], ["human", "需人工處理"], ["sent", "已傳送"]]
         .map(([value, label]) => el("option", { value, textContent: label })));
     queueSelect.value = queueFilter;
     $("#list").replaceChildren(
-      el("div", { id: "tools" },
-        el("button", { className: "main", textContent: `Agent 分派 ${todo.length} 份`, disabled: busy || !todo.length, onclick: () => classify(todo) }),
+      ...(isStaff ? [el("div", { id: "tools" },
         el("button", { textContent: "掃描／整理多頁", disabled: busy, onclick: openScanEditor }),
         el("label", { id: "dropzone", textContent: "匯入／拖曳公文" },
           el("input", { id: "upload-input", type: "file", multiple: true,
             accept: ".pdf,.docx,.txt,.png,.jpg,.jpeg,.tif,.tiff" })),
-        el("label", {}, el("input", { id: "allow-ai", type: "checkbox" }),
-          el("span", { id: "allow-ai-note",
-            textContent: "我已確認本批每份文件均非密件／非限制資料，並可送一般 Agent 初分（需授權角色；未勾選則只登錄、不送模型）" }))),
+        el("p", { className: "muted processing-warning",
+          textContent: "上傳只登錄公文並加入「Agent 授權」頁；未經逐筆允許不會送交 Agent。完整檢查通過後授權的文件才會傳送全文至信任的 MODEL_URL。" }))] : []),
       el("div", { id: "queue-filters" },
         el("input", { type: "search", ariaLabel: "搜尋公文", placeholder: "搜尋編號、主旨、機關、單位或日期",
           value: query, oninput: (e) => { query = e.target.value; draw(); const input = $('#list input[type=search]'); input.focus(); input.setSelectionRange(query.length, query.length); } }),
         queueSelect),
+      selectedUnit && el("h3", { textContent: `${selectedUnit}｜待確認 ${visible.length}｜已確認 ${sent.length}` }),
       el("h3", { textContent: `收文佇列 ${visible.length}` }), ...visible.map(card),
       el("h3", { textContent: `已傳送 ${sent.length}` }), ...sent.map(card));
     setupDropzone();
@@ -566,10 +915,30 @@ function draw() {
 }
 
 function drawDoc() {
+  const isStaff = currentUser && currentUser.role !== "teacher";
   const d = docs.find((x) => x.id === docId);
-  if (!d) return $("#doc").replaceChildren(el("p", { className: "muted", textContent: "選一份公文來看。" }));
+  if (!d) {
+    if (isStaff) {
+      const selected = groups.find((group) => group.unit === selectedUnit);
+      return $("#doc").replaceChildren(
+        el("h2", { textContent: selected ? `${selected.unit}｜公文分組` : "各單位公文分組" }),
+        el("p", { className: "muted", textContent:
+          "先選擇單位查看文件清單，再點選文件檢視原始檔、OCR 與初分依據。" }),
+        ...groups.map((group) => el("button", {
+          className: "card",
+          ariaCurrent: String(group.unit === selectedUnit),
+          onclick: () => selectUnit(group.unit),
+        },
+        el("strong", { textContent: group.unit }),
+        el("span", { className: "muted",
+          textContent: `待確認 ${group.awaiting_count}｜已確認 ${group.confirmed_count}` }))),
+      );
+    }
+    return $("#doc").replaceChildren(el("p", { className: "muted",
+      textContent: currentUser ? "選一份公文來看。" : "登入後可查看公文。" }));
+  }
   let box = null;
-  if (d.recipient || person === CLERK) {
+  if (d.recipient || isStaff) {
     const select = el("select", { id: "review-recipient", ariaLabel: "覆核後收件單位" },
       ...people.map((p) => el("option", { textContent: p })));
     select.value = d.sent_to || d.recipient || people[0];
@@ -579,29 +948,33 @@ function drawDoc() {
         ? el("dl", {}, ...[["建議收件人", d.recipient], ["主題", d.topic], ["處理動作", d.action], ["理由", d.reason]]
             .flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))
         : el("p", { className: "muted", textContent: "還沒處理。" }),
-      person === CLERK && el("div", { className: "row" },
+      isStaff && el("div", { className: "row" },
         d.ingestion_status === "ready" && !d.ai_processing_allowed
-          ? el("button", { textContent: "授權後送一般 Agent 初分", disabled: busy,
-              onclick: () => classifyAfterClearance(d) })
+          ? el("button", { textContent: "前往 Agent 授權頁",
+              onclick: () => { viewMode = "authorization"; docId = null; draw(); } })
           : d.ingestion_status !== "ready" && d.ingestion_status
             ? el("span", { className: "muted", textContent: "需先完成 OCR／完整性處理，不能送 Agent" })
-            : el("button", { textContent: d.recipient ? "重新判斷" : "Agent 分派", disabled: busy,
-              onclick: () => classify([d]) }),
+            : d.classification_status === "error"
+              ? el("button", { textContent: "重試初分", disabled: busy, onclick: () => retryClassification(d) })
+              : el("span", { className: "muted",
+                  textContent: d.classification_status === "processing" ? "已排入背景初分" :
+                    d.classification_status === "pending" ? "等待背景初分" :
+                      d.classification_status === "classified" ? "初分完成，等待人工覆核" : "無可執行的初分工作" }),
         select,
         el("button", { textContent: "採納建議", disabled: busy || !d.recipient,
           onclick: () => reviewDocument(d, "confirm") }),
         el("button", { textContent: "拒絕建議", disabled: busy, onclick: () => reviewDocument(d, "reject") }),
         el("button", { className: "main", textContent: "改派", disabled: busy,
           onclick: () => reviewDocument(d, "reassign") })),
-      person === CLERK && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫覆核或完整性檢視理由", disabled: busy }),
-      person === CLERK && d.ingestion_status && d.ingestion_status !== "ready" &&
+      isStaff && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫覆核或完整性檢視理由", disabled: busy }),
+      isStaff && d.ingestion_status && d.ingestion_status !== "ready" &&
         el("div", { className: "row" },
           el("button", { textContent: "記錄已人工檢視", disabled: busy,
             onclick: () => reviewIntegrity(d, "reviewed") }),
           el("button", { textContent: "記錄需補件", disabled: busy,
             onclick: () => reviewIntegrity(d, "resubmission_requested") })),
-      person === CLERK && el("p", { className: "muted",
-        textContent: "Agent 初分只是建議；覆核 API 僅接受已驗證 provider 授予的權限。尚未設定學校登入服務時，操作會被拒絕。" }),
+      isStaff && el("p", { className: "muted",
+        textContent: "Agent 初分只是建議；確認與改派會依登入帳號的角色權限檢查。" }),
       stepsLine(d.steps));
   }
   $("#doc").replaceChildren(
@@ -615,10 +988,28 @@ function drawDoc() {
     d.responsibility_basis && el("p", {}, el("strong", { textContent: "職掌依據：" }), d.responsibility_basis),
     d.uncertainty && el("p", {}, el("strong", { textContent: "不確定性／例外：" }), d.uncertainty),
     d.page_texts?.length
-      ? el("div", {}, ...d.page_texts.map((text, index) =>
-          el("section", { className: "box" },
-            el("h3", { textContent: `第 ${index + 1} 頁 OCR／擷取文字` }),
-            el("pre", { textContent: text || "此頁沒有可讀取的文字；請檢視上方原始文件。" }))))
+      ? el("div", {}, ...d.page_texts.map((text, index) => {
+          const canPreview = d.original_filename &&
+            ["pdf", "png", "jpg", "jpeg", "tif", "tiff"].includes((d.file_type || "").toLowerCase());
+          const preview = canPreview
+            ? el("img", {
+                className: "page-preview",
+                src: `/api/ingested/${encodeURIComponent(d.id)}/pages/${index + 1}/preview`,
+                alt: `原始文件第 ${index + 1} 頁影像`,
+                loading: "lazy",
+                onerror: (event) => {
+                  event.target.replaceWith(el("p", {
+                    className: "muted",
+                    textContent: "此頁影像預覽無法顯示；請開啟原始檔檢視。",
+                  }));
+                },
+              })
+            : null;
+          return el("section", { className: "box" },
+            el("h3", { textContent: `第 ${index + 1} 頁原始影像與 OCR／擷取文字` }),
+            preview,
+            el("pre", { textContent: text || "此頁沒有可讀取的文字；請檢視原始文件。" }));
+        }))
       : el("pre", { textContent: d.text ?? "這份還沒有全文，只有主旨。執行 python get_docs.py 可以下載。" }));
 }
 
@@ -630,9 +1021,25 @@ function stepsLine(steps) {
 }
 
 function drawAsk() {
-  $("#ask").hidden = person === CLERK || !received(person).length;
+  const isTeacher = currentUser?.role === "teacher";
+  const isAdmin = currentUser?.role === "admin";
+  const targetPerson = isTeacher ? person : askPerson;
+  const form = $("#ask form");
+  const existingSelector = form.querySelector("#ask-person");
+  if (isAdmin && people.length) {
+    const selector = el("select", { id: "ask-person", ariaLabel: "選擇收件單位",
+      onchange: (event) => { askPerson = event.target.value; drawAsk(); } },
+      ...people.map((name) => el("option", { value: name, textContent: name })));
+    selector.value = askPerson;
+    if (existingSelector) existingSelector.replaceWith(selector);
+    else form.prepend(selector);
+  } else if (existingSelector) {
+    existingSelector.remove();
+  }
+  $("#ask").hidden = !currentUser || (!isAdmin && !isTeacher) ||
+    (isTeacher && !received(person).length);
   $("#ask button").disabled = busy;
-  $("#answers").replaceChildren(...(answers[person] ?? []).flatMap(({ question, answer, sources, steps }) => [
+  $("#answers").replaceChildren(...(answers[targetPerson] ?? []).flatMap(({ question, answer, sources, steps }) => [
     el("p", { className: "q", textContent: question }),
     el("div", { className: "a" },
       el("p", { textContent: answer ?? "Agent 找資料中…" }),
@@ -648,7 +1055,9 @@ function drawAsk() {
 
 $("#ask form").onsubmit = (e) => {
   e.preventDefault();
-  const input = $("#ask input"), who = person, item = { question: input.value.trim(), answer: null, sources: [], steps: [] };
+  const input = $("#ask input");
+  const who = currentUser?.role === "teacher" ? person : askPerson;
+  const item = { question: input.value.trim(), answer: null, sources: [], steps: [] };
   if (!item.question || busy) return;
   (answers[who] ??= []).push(item);
   input.value = "";
@@ -660,7 +1069,7 @@ $("#ask form").onsubmit = (e) => {
 };
 
 setupScanEditor();
-api("/api/data").then((data) => { ({ docs, people } = data); draw(); }).catch((e) => say(e.message, true));
+initializeApp();
 </script>
 </body>
 </html>
