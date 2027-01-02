@@ -35,7 +35,7 @@ class AgentCacheTests(unittest.TestCase):
             call(agent.SLOTS_URL, params=model_params, timeout=10),
         ])
         post.assert_called_once_with(
-            agent.CACHE_URL, params=model_params, timeout=10
+            agent.CACHE_URL, json=model_params, timeout=10
         )
         self.assertEqual(result, {"id_slot": 0, "n_erased": 42})
         self.assertFalse(agent._SLOT_CACHE_DIRTY)

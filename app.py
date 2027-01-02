@@ -64,8 +64,19 @@ def _classification_readiness(document: dict) -> tuple[bool, str]:
     return ready, "" if ready else "既有公文缺少足夠文字內容；需人工處理，未送交 Agent。"
 
 
-def _schedule_authorized_classification(doc_id: str, *, legacy_ready: bool = False) -> bool:
-    if not data.claim_authorized_classification(doc_id, legacy_ready=legacy_ready):
+def _schedule_authorized_classification(
+    doc_id: str,
+    *,
+    legacy_ready: bool = False,
+    allow_classified: bool = False,
+    actor: str = "system",
+) -> bool:
+    if not data.claim_authorized_classification(
+        doc_id,
+        legacy_ready=legacy_ready,
+        allow_classified=allow_classified,
+        actor=actor,
+    ):
         return False
     try:
         _CLASSIFICATION_EXECUTOR.submit(_classify_authorized_document, doc_id)
@@ -79,7 +90,9 @@ def _schedule_authorized_classification(doc_id: str, *, legacy_ready: bool = Fal
     return True
 
 
-def _try_schedule_authorized_classification(doc_id: str) -> bool:
+def _try_schedule_authorized_classification(
+    doc_id: str, *, reassign: bool = False, actor: str = "system"
+) -> bool:
     document = data.get_doc(doc_id)
     if document is None:
         return False
@@ -90,7 +103,10 @@ def _try_schedule_authorized_classification(doc_id: str) -> bool:
         )
         return False
     return _schedule_authorized_classification(
-        doc_id, legacy_ready=not bool(document.get("ingestion_status"))
+        doc_id,
+        legacy_ready=not bool(document.get("ingestion_status")),
+        allow_classified=reassign,
+        actor=actor,
     )
 
 
@@ -122,7 +138,7 @@ class Send(BaseModel):
 class Review(BaseModel):
     decision: str
     recipient: str | None = None
-    reason: str = Field(min_length=1, max_length=2000)
+    reason: str = Field(default="", max_length=2000)
 
 
 class AIProcessingClearance(BaseModel):
@@ -258,7 +274,10 @@ def _agent_authorization_queue(principal: auth.Principal) -> list[dict]:
 
 @app.get("/")
 def page():
-    return FileResponse(data.HERE / "index.html")
+    return FileResponse(
+        data.HERE / "index.html",
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
 
 
 @app.get("/api/auth/status")
@@ -379,6 +398,8 @@ def decide_agent_authorizations(body: AgentAccessDecision, request: Request):
         raise HTTPException(400, "decision 必須是 allow 或 deny。")
     if len(body.doc_ids) != len(set(body.doc_ids)):
         raise HTTPException(400, "同一筆批次不可重複包含公文。")
+    if len(body.doc_ids) != 1:
+        raise HTTPException(400, "Agent 讀取授權必須逐筆決定，每次只能選一份公文。")
 
     documents = auth.visible_documents(principal)
     by_id = {document["id"]: document for document in documents}
@@ -427,7 +448,8 @@ def classification_status(request: Request):
     principal = auth.require_principal(request)
     documents = auth.visible_documents(principal)
     fields = (
-        "id", "recipient", "topic", "action", "reason", "evidence",
+        "id", "recipient", "department", "division", "co_units", "confidence",
+        "review_required", "topic", "action", "reason", "evidence",
         "responsibility_basis", "uncertainty", "steps", "sent_to",
         "review_status", "classification_status", "classification_detail",
     )
@@ -447,6 +469,24 @@ def assign(doc_id: str, request: Request):
         raise HTTPException(409, "請先在 Agent 授權頁明確允許此公文。")
     if not _try_schedule_authorized_classification(doc_id):
         raise HTTPException(409, "此公文目前不能初分；請確認完整性、授權及目前處理狀態。")
+    return find(doc_id)
+
+
+@app.post("/api/docs/{doc_id}/reassign")
+def reassign_with_agent(doc_id: str, request: Request):
+    principal, _ = auth.require_document_read(request, doc_id)
+    if "documents:classify" not in principal.permissions:
+        raise HTTPException(403, "目前身分沒有執行初分的權限。")
+    authorization = data.get_agent_access_records([doc_id]).get(doc_id)
+    if not authorization or authorization["decision"] != "allowed":
+        raise HTTPException(409, "請先在 Agent 授權頁明確允許此公文。")
+    if not _try_schedule_authorized_classification(
+        doc_id, reassign=True, actor=principal.subject
+    ):
+        raise HTTPException(
+            409,
+            "此公文目前不能重新分配；請確認逐筆授權、完整性及目前處理狀態。",
+        )
     return find(doc_id)
 
 

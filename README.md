@@ -30,17 +30,31 @@
 
 背景初分與公文問答共用一把 process 內鎖，鎖涵蓋整個模型工具流程，不只是單次 HTTP 請求。每次模型任務開始前，若程式追蹤到 slot 狀態未知或自上次 erase 後曾送過模型請求，就先檢查再清除；程式啟動時狀態視為未知。成功 erase 後才標記為乾淨；每次模型任務結束或失敗後都標記為可能含有前一任務的 prompt。llama-server 的 slot 狀態 API 沒有文件化的「cache 是否非空」欄位，因此是否需要清除由這個程式內 dirty 狀態決定，不從不存在的 server 欄位推測。
 
-檢查使用官方 `GET /props?model={MODEL_NAME}` 的 `total_slots`，必須等於 1；再讀 `GET /slots?model={MODEL_NAME}`，必須只回傳一個 slot，`id` 必須等於 `CACHE_SLOT_ID`（預設 0），而 `is_processing` 必須明確為 `false`。只有這些檢查通過才呼叫 `POST /slots/{id_slot}?action=erase&model={MODEL_NAME}`，並驗證回應的 `id_slot` 與 `n_erased`。`/props`、`/slots` 不可讀、回應格式不符、多 slot、slot 忙碌或 erase 失敗時，該任務停止，下一個模型提示不會送出。這些檢查、erase 與整個 Agent 操作都受同一把 process 內鎖保護，避免本程式的分類、問答及背景工作互相競態；目前 `start.bat` 使用 Uvicorn 單一 worker，不可改成多 worker 或同時啟動多個 app instance 共用模型服務。模型服務仍須只供此程式使用。
+檢查使用官方 `GET /props?model={MODEL_NAME}` 的 `total_slots`，必須等於 1；再讀 `GET /slots?model={MODEL_NAME}`，必須只回傳一個 slot，`id` 必須等於 `CACHE_SLOT_ID`（預設 0），而 `is_processing` 必須明確為 `false`。只有這些檢查通過才呼叫 `POST /slots/{id_slot}?action=erase`，並以 JSON body `{"model": MODEL_NAME}` 指定 router model；收到回應後驗證 `id_slot` 與 `n_erased`。`/props`、`/slots` 不可讀、回應格式不符、多 slot、slot 忙碌或 erase 失敗時，該任務停止，下一個模型提示不會送出。這些檢查、erase 與整個 Agent 操作都受同一把 process 內鎖保護，避免本程式的分類、問答及背景工作互相競態；目前 `start.bat` 使用 Uvicorn 單一 worker，不可改成多 worker 或同時啟動多個 app instance 共用模型服務。模型服務仍須只供此程式使用。
 
-單一 slot 是必要條件：使用 `start_gemma.bat` 時已設定 `--parallel 1 --cache-ram 0`。目前 WSL `llama serve` 顯示 4 slots 時，請自行停止並以相同模型／其他參數重新啟動，加上 `--parallel 1 --cache-ram 0`（或將 `LLAMA_ARG_N_PARALLEL` 設為 `1`，且移除覆蓋它的 `--parallel 4`／`-np 4`）；本次程式修改不會操作或重啟 WSL 服務。啟動後可用 `/props` 確認 `total_slots` 為 1、`/slots` 確認只有一個 slot。`--cache-ram 0` 關閉 server 共用的 RAM prompt cache；不要啟用 `--cache-disk`，因為此流程不清理磁碟 prompt cache。
+單一 slot 是必要條件：使用 `start_gemma.bat` 時已設定 `--parallel 1 --cache-ram 0`，並以使用者暫存目錄設定 `--slot-save-path`。此 llama.cpp build 的 `POST /slots/{id_slot}` handler 即使 action 是 `erase`，也會在 `--slot-save-path` 未設定時拒絕請求；此選項只為啟用 slot action endpoint，本程式不呼叫 save/restore，erase handler 只清除指定 slot 的記憶體 prompt cache。WSL 上請先建立受限存取的目錄（例如 `mkdir -p "$HOME/.cache/llama-slot-cache"`），停止服務後用原本模型及參數重新啟動，額外加入 `--parallel 1 --cache-ram 0 --slot-save-path "$HOME/.cache/llama-slot-cache/"`（或將 `LLAMA_ARG_N_PARALLEL` 設為 `1`，並移除覆蓋它的 `--parallel 4`／`-np 4`）；本次程式修改不會操作或重啟 WSL 服務。啟動後可用 `/props` 確認 `total_slots` 為 1、`/slots` 確認只有一個 slot。`--cache-ram 0` 關閉 server 共用的 RAM prompt cache；不要啟用 `--cache-disk`，因為此流程不清理磁碟 prompt cache。slot cache 檔案可能包含提示內容，請不要把 save/restore 檔案目錄設成共用或公開可讀位置。
 
-`MODEL_SERVER_URL` 預設由 `MODEL_URL` 移除結尾 `/v1` 得出；`SLOTS_URL` 預設為 `{MODEL_SERVER_URL}/slots`，`CACHE_URL` 預設為 `{SLOTS_URL}/{CACHE_SLOT_ID}?action=erase`。router mode 的呼叫會帶 `model=MODEL_NAME`；自訂端點時可分別設定這些環境變數，且狀態與 erase URL 必須指向同一服務及同一 slot。`agent.clear_cache()` 也會先驗證單 slot 與 idle 狀態，不是公開 Web API。erase 只清指定 slot 的 prompt cache，不會釋放或修復活動請求的 KV capacity；`--slot-save-path` 是 slot cache 檔案目錄設定，與 erase 無關。參考 [llama.cpp server API 文件](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) 的 `/props`、`/slots` 與 Slot Save/Restore/Erase 章節。
+`MODEL_SERVER_URL` 預設由 `MODEL_URL` 移除結尾 `/v1` 得出；`SLOTS_URL` 預設為 `{MODEL_SERVER_URL}/slots`，`CACHE_URL` 預設為 `{SLOTS_URL}/{CACHE_SLOT_ID}?action=erase`。router mode 的 GET 狀態查詢以 query parameter 指定 `model`；POST erase 則以 JSON body `{"model": MODEL_NAME}` 指定路由模型。自訂端點時可分別設定這些環境變數，且狀態與 erase URL 必須指向同一服務及同一 slot。`agent.clear_cache()` 也會先驗證單 slot 與 idle 狀態，不是公開 Web API。erase 只清指定 slot 的 prompt cache，不會釋放或修復活動請求的 KV capacity。參考與目前服務 build 相符的 [llama.cpp server API 文件](https://github.com/ggml-org/llama.cpp/blob/525dba565/tools/server/README.md) 及 [router POST handler](https://github.com/ggml-org/llama.cpp/blob/525dba565/tools/server/server-models.cpp#L2621-L2628)、[slot action handler](https://github.com/ggml-org/llama.cpp/blob/525dba565/tools/server/server-context.cpp#L6345-L6367)。
 
 ### 收文匯入（Story 1A）
 
 在「文書組長」畫面可一次選取或拖曳最多 10 個 PDF、DOCX、TXT、PNG、JPEG 或 TIFF 檔案；每檔上限 20 MB、單批上限 50 MB。原始檔保存在 `uploads/`，以 SHA-256 識別及去重；文字擷取、頁面和初分狀態存入 SQLite。OCR/初分不會覆寫原檔。資料庫啟動時只做可重複執行的加欄位遷移與新增表，不會刪除或重建既有資料。
 
-可搜尋收文編號、主旨、發文機關、日期及建議單位，並篩選待處理、Agent 處理中、初分失敗、已有建議、待 OCR、不完整、需人工處理或已傳送項目。文書人員可從單位群組查看待確認與已確認數量，再選取該單位的文件清單及單件詳情。所有新上傳及既有未決公文都只登錄、不送模型，集中在獨立的「Agent 授權」頁；舊資料庫的建議／分派紀錄也會列入待確認，允許後保留既有結果且不重複初分。具備完整公文讀取及初分權限的人員可逐筆或批次選取「允許 Agent 讀取」或「拒絕／機密，不給 Agent」；決策原子寫入並記錄操作人、時間、決定及理由，決策後立即離開待授權清單，且相反決定不能覆蓋。拒絕只封鎖 Agent 讀取，不刪除原始公文。允許即表示人工確認該文件非密件／非限制資料；只有 OCR 與完整性檢查通過後，才會自動排入背景初分並將全文傳送至畫面顯示的 `MODEL_URL`。未授權、待 OCR 或不完整文件不會送出，並留給人工處理。啟動時會復原中斷中的處理狀態，並只掃描已明確允許且符合完整性條件的 pending 文件；原子 claim 防止重複工作。模型失敗保留文件並顯示錯誤，授權人員可重試。初分會顯示逐字原文依據、靜態職掌依據及不確定性；只有建議，不代表正式分派。
+可搜尋收文編號、主旨、發文機關、日期及建議單位，並篩選待處理、Agent 處理中、初分失敗、已有建議、待 OCR、不完整、需人工處理或已傳送項目。文書人員可從單位群組查看待確認與已確認數量，再選取該單位的文件清單及單件詳情。所有新上傳及既有未決公文都只登錄、不送模型，集中在獨立的「Agent 授權」頁；舊資料庫的建議／分派紀錄也會列入待確認。具備完整公文讀取及初分權限的人員必須逐筆選擇「允許 Agent 讀取」或「拒絕／機密，不給 Agent」；決策原子寫入並記錄操作人、時間、決定及理由，決策後立即離開待授權清單，且相反決定不能覆蓋。拒絕只封鎖 Agent 讀取，不刪除原始公文。允許即表示人工確認該文件非密件／非限制資料；只有 OCR 與完整性檢查通過後，才會自動排入背景初分並將全文傳送至畫面顯示的 `MODEL_URL`。未授權、待 OCR 或不完整文件不會送出，並留給人工處理。啟動時會復原中斷中的處理狀態，並只掃描已明確允許且符合完整性條件的 pending 文件；原子 claim 防止重複工作。模型失敗保留文件並顯示錯誤，授權人員可重試。初分會顯示逐字原文依據、靜態職掌依據及不確定性；只有建議，不代表正式分派。
+
+已完成初分且仍有逐筆 Agent 讀取授權的文件，可在單件詳情按「重新分配」重新執行 Agent 初分。這只更新該文件的 Agent 建議，不會改動已確認的正式收件單位；新建議會回到待人工覆核狀態。此操作再次檢查授權及完整性，並以原子 claim 避免同一文件重複排程。
+
+### 重設既有初分結果
+
+若要讓既有公文依新名錄重新逐筆授權與初分，先停止 `app.py`／Uvicorn 及背景工作，再從 repository 根目錄執行（將路徑換成確定要處理的資料庫）：
+
+```bash
+./.venv/bin/python reset_classifications.py --database /absolute/path/to/demo.db
+```
+
+工具會先顯示解析後的資料庫完整路徑、筆數與唯一的新備份路徑，再要求輸入包含該完整路徑的確認文字；不同意或確認不完全相同時不會修改資料。備份以 SQLite backup API 建立並檢查完整性，拒絕覆寫既有備份；之後才套用加欄位／新增表遷移，並在單一交易內完成重設。工具可重複執行，不會重複保存相同快照，也不會呼叫模型。
+
+重設會把舊建議、分派值、分類狀態及 Agent 授權封存於資料庫的 `legacy_classification_snapshots`，清空目前建議與分派欄位，並讓 `docs.csv`、既有收文及結果中的每份公文回到待逐筆授權狀態；`ai_processing_allowed` 會設為 false。既有初分歷史、覆核／稽核事件、帳號與 session、原始檔、上傳紀錄及 OCR 文字保留。頁面會將封存內容標成「僅歷史，不是目前結果」，不會把舊單位值推測映射到新名錄。重設後只有人員逐筆允許且完整性檢查通過的公文才可送交 Agent；拒絕或尚未決定的文件不會送模型。請保護備份與資料庫檔案，兩者都包含公文相關敏感資訊。
 
 初分執行時由 `agent.py` 載入 `unit_directory.py`：模型讀取文件後，以公務事項檢索名錄職掌，程式只接受本次檢索回傳且名錄明列的處室／組別，並驗證單位職掌與公文證據都是逐字摘錄。沒有足夠依據時不提出特定單位；名錄自己標示組名、權責或現行性待確認時，輸出會保留人工覆核提醒。單位名錄取自提供的初分摘要，並非核定分文權責表；部署前仍須由校方確認正式名稱、代碼及現行權責。新帳號、改派和 UI 選項均使用該名錄。程式不會自動遷移既有資料庫內的收件值；不在名錄的歷史值會明確提示為舊值，須人工處理。
 
@@ -62,9 +76,9 @@ PDF、PNG、JPEG 與 TIFF 收文詳情會逐頁顯示原始頁面影像及對應
 
 若要重設既有帳號密碼，請在 WSL 的 repository 根目錄執行 `./.venv/bin/python manage_accounts.py reset-password`（或使用該環境的 Python 執行 `python manage_accounts.py reset-password`）。CLI 會先詢問帳號，再以隱藏輸入要求新密碼及確認；密碼不可放在命令列。成功時會原子更新 Argon2id hash、撤銷該帳號的所有有效 session，並新增不含密碼或 hash 的 `auth_audit_events` 紀錄。帳號不存在時不會詢問密碼或修改資料；若尚未建立第一位管理員，請先執行 `python manage_accounts.py bootstrap-admin`。
 
-角色權限由伺服器從資料庫帳號決定：`admin` 可讀取全部公文、初分、匯入、覆核、對選定收件單位的收文提問及管理帳號；`clerk` 可讀取全部公文、初分、匯入及覆核；`teacher` 只能讀取綁定收件人已收到的公文並對自己的收文提問。teacher 的收件人身分不從請求本文決定。Agent 初分只是建議；確認、拒絕或改派仍需具 `documents:review` 權限、填寫理由，並寫入追加式覆核紀錄。本機帳號只代表此應用程式的管理員指派，不能代替學校正式身分驗證及角色對照。
+角色權限由伺服器從資料庫帳號決定：`admin` 可讀取全部公文、初分、匯入、覆核、對選定收件單位的收文提問及管理帳號；`clerk` 可讀取全部公文、初分、匯入及覆核；`teacher` 只能讀取綁定收件人已收到的公文並對自己的收文提問。teacher 的收件人身分不從請求本文決定。Agent 初分只是建議；確認、改派及非首次的拒絕仍需具 `documents:review` 權限、填寫理由，並寫入追加式覆核紀錄。只有首次拒絕 Agent 初分可不填理由。本機帳號只代表此應用程式的管理員指派，不能代替學校正式身分驗證及角色對照。
 
-單位職掌目前取自 `unit_directory.py`，沒有生效日期或版本管理；`data.PEOPLE` 是該名錄的相容性選項映射，不再維護獨立的職稱清單。名錄原始來源註記與個別疑義一併保留；模型輸出仍只是初分建議，且所有正式確認、拒絕或改派都必須由具權限人員留下覆核理由。資料庫中舊帳號綁定及舊收件值不會在啟動時自動改名或刪除；若舊帳號收件值不是現行名錄單位，它仍只會比對原本完全相同的歷史收件值，不能作為新的初分／改派選項。稽核表記錄收件、Agent 讀取授權決定、初分狀態、完整性檢視及覆核操作。
+單位職掌目前取自 `unit_directory.py`，沒有生效日期或版本管理；`data.PEOPLE` 是該名錄的相容性選項映射，不再維護獨立的職稱清單。名錄原始來源註記與個別疑義一併保留；模型輸出仍只是初分建議，須由具權限人員覆核；首次拒絕 Agent 初分可不填理由，其他確認、拒絕或改派均須留下覆核理由。資料庫中舊帳號綁定及舊收件值不會在啟動時自動改名或刪除；若舊帳號收件值不是現行名錄單位，它仍只會比對原本完全相同的歷史收件值，不能作為新的初分／改派選項。稽核表記錄收件、Agent 讀取授權決定、初分狀態、完整性檢視及覆核操作。
 
 請勿刪除 `demo.db` 或 `uploads/` 來「重設」資料。新增狀態與稽核事件採向後相容遷移，既有資料會保留。
 
