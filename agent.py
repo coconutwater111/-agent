@@ -7,7 +7,9 @@ call_model() 已經寫好。函式名稱、參數和回傳格式不要改，畫�
 """
 import json
 import os
+import threading
 from typing import TypedDict
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from langgraph.graph import END, START, StateGraph
@@ -17,18 +19,135 @@ import unit_directory
 
 MODEL_URL = os.getenv("MODEL_URL", "http://localhost:8080/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "ggml-org/gemma-4-12B-it-GGUF:Q4_0")
-CACHE_URL = os.getenv("CACHE_URL", "http://localhost:8080/slots/0?action=erase")
+MODEL_SERVER_URL = os.getenv(
+    "MODEL_SERVER_URL",
+    MODEL_URL.rstrip("/").removesuffix("/v1"),
+).rstrip("/")
+SLOTS_URL = os.getenv("SLOTS_URL", f"{MODEL_SERVER_URL}/slots").rstrip("/")
+try:
+    CACHE_SLOT_ID = int(os.getenv("CACHE_SLOT_ID", "0"))
+except ValueError as error:
+    raise RuntimeError("CACHE_SLOT_ID must be a non-negative integer") from error
+if CACHE_SLOT_ID < 0:
+    raise RuntimeError("CACHE_SLOT_ID must be a non-negative integer")
+CACHE_URL = os.getenv(
+    "CACHE_URL",
+    f"{SLOTS_URL}/{CACHE_SLOT_ID}?action=erase",
+)
+_MODEL_OPERATION_LOCK = threading.RLock()
+_SLOT_CACHE_DIRTY = True
 
 
 class AgentError(RuntimeError):
     """agent 沒辦法完成時丟出，訊息會顯示在畫面上。"""
 
 
+def _assert_single_idle_slot() -> None:
+    params = {"model": MODEL_NAME}
+    try:
+        props_response = httpx.get(f"{MODEL_SERVER_URL}/props", params=params, timeout=10)
+        props_response.raise_for_status()
+        props = props_response.json()
+        slots_response = httpx.get(SLOTS_URL, params=params, timeout=10)
+        slots_response.raise_for_status()
+        slots = slots_response.json()
+    except httpx.HTTPStatusError as error:
+        raise AgentError(
+            f"無法確認 llama-server slot 狀態（HTTP {error.response.status_code}）；"
+            "已停止送出模型請求。"
+        ) from error
+    except (httpx.HTTPError, ValueError) as error:
+        raise AgentError(
+            "無法確認 llama-server slot 狀態；已停止送出模型請求。"
+        ) from error
+
+    total_slots = props.get("total_slots") if isinstance(props, dict) else None
+    if type(total_slots) is not int or total_slots != 1:
+        raise AgentError(
+            "llama-server 必須只有一個 slot 才能安全清除 prompt cache；"
+            "請以 --parallel 1 重新啟動服務。"
+        )
+    if not isinstance(slots, list) or len(slots) != 1 or not isinstance(slots[0], dict):
+        raise AgentError("llama-server slot 清單與單一 slot 設定不符；已停止送出模型請求。")
+
+    slot = slots[0]
+    slot_id = slot.get("id")
+    if type(slot_id) is not int or slot_id != CACHE_SLOT_ID:
+        raise AgentError("llama-server 回報的 slot ID 與設定不符；已停止送出模型請求。")
+    if slot.get("is_processing") is not False:
+        raise AgentError("目標 llama-server slot 忙碌或狀態不明；已停止清除及送出模型請求。")
+
+
+def _post_cache_erase() -> dict:
+    try:
+        response = httpx.post(
+            CACHE_URL,
+            params={"model": MODEL_NAME},
+            timeout=10,
+        )
+        response.raise_for_status()
+        result = response.json()
+    except httpx.HTTPStatusError as error:
+        raise AgentError(
+            f"llama-server slot cache 清除失敗（HTTP {error.response.status_code}）；"
+            "已停止送出模型請求。"
+        ) from error
+    except (httpx.HTTPError, ValueError) as error:
+        raise AgentError(
+            "無法確認 llama-server slot cache 已清除；已停止送出模型請求。"
+        ) from error
+
+    if (
+        not isinstance(result, dict)
+        or type(result.get("id_slot")) is not int
+        or result["id_slot"] != CACHE_SLOT_ID
+        or type(result.get("n_erased")) is not int
+        or result["n_erased"] < 0
+    ):
+        raise AgentError("llama-server 回傳的 slot cache 清除結果無效；已停止送出模型請求。")
+    return result
+
+
+def _validate_slot_endpoints() -> None:
+    model_endpoint = urlsplit(MODEL_SERVER_URL)
+    slots_endpoint = urlsplit(SLOTS_URL)
+    erase_endpoint = urlsplit(CACHE_URL)
+    if (
+        not model_endpoint.scheme
+        or not model_endpoint.netloc
+        or (model_endpoint.scheme.lower(), model_endpoint.netloc.lower())
+        != (slots_endpoint.scheme.lower(), slots_endpoint.netloc.lower())
+        or (slots_endpoint.scheme.lower(), slots_endpoint.netloc.lower())
+        != (erase_endpoint.scheme.lower(), erase_endpoint.netloc.lower())
+        or slots_endpoint.query
+        or slots_endpoint.fragment
+    ):
+        raise AgentError("llama-server slot 狀態與 erase URL 未指向同一服務；未清除 cache。")
+
+    expected_erase_path = f"{slots_endpoint.path.rstrip('/')}/{CACHE_SLOT_ID}"
+    erase_query = parse_qs(erase_endpoint.query, keep_blank_values=True)
+    if (
+        erase_endpoint.path != expected_erase_path
+        or erase_query.get("action") != ["erase"]
+        or "model" in erase_query
+    ):
+        raise AgentError("CACHE_URL 必須是同一服務的指定 slot erase URL；未清除 cache。")
+
+
 def clear_cache() -> dict:
-    """Erase the configured slot's prompt cache; call only after confirming the slot is idle."""
-    response = httpx.post(CACHE_URL, timeout=10)
-    response.raise_for_status()
-    return response.json()
+    """Verify the configured slot is idle, then erase its prompt cache."""
+    global _SLOT_CACHE_DIRTY
+    with _MODEL_OPERATION_LOCK:
+        _validate_slot_endpoints()
+        _assert_single_idle_slot()
+        result = _post_cache_erase()
+        _SLOT_CACHE_DIRTY = False
+        return result
+
+
+def _prepare_slot_for_model_run() -> None:
+    if _SLOT_CACHE_DIRTY:
+        clear_cache()
 
 
 class _ToolFailure(ValueError):
@@ -54,18 +173,21 @@ def call_model(messages: list, tools: list) -> dict:
 
     回傳訊息的 tool_calls 是 Gemma 想用的工具。它只是「想用」，要由你的程式執行。
     """
+    global _SLOT_CACHE_DIRTY
     try:
-        res = httpx.post(f"{MODEL_URL}/chat/completions", timeout=300, json={
-            "model": MODEL_NAME,
-            "temperature": 0,
-            "messages": messages,
-            "tools": tools,
-            "tool_choice": "required",  # 每一步都要選一個工具
-            "parallel_tool_calls": False,
-            "chat_template_kwargs": {"enable_thinking": False},
-        })
-        res.raise_for_status()
-        return res.json()["choices"][0]["message"]
+        with _MODEL_OPERATION_LOCK:
+            _SLOT_CACHE_DIRTY = True
+            res = httpx.post(f"{MODEL_URL}/chat/completions", timeout=300, json={
+                "model": MODEL_NAME,
+                "temperature": 0,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "required",  # 每一步都要選一個工具
+                "parallel_tool_calls": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            })
+            res.raise_for_status()
+            return res.json()["choices"][0]["message"]
     except httpx.ConnectError:
         raise AgentError(f"連不到 Gemma（{MODEL_URL}），請先啟動 llama-server")
     except httpx.HTTPStatusError as e:
@@ -157,12 +279,18 @@ def _run_tool_agent(system_prompt: str, user_prompt: str, tools: list[dict], dis
         lambda state: "stop" if state.get("result") is not None or state["turns"] >= max_steps else "continue",
         {"continue": "model", "stop": END},
     )
-    state = graph.compile().invoke({
-        "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-        "steps": [],
-        "turns": 0,
-        "result": None,
-    })
+    global _SLOT_CACHE_DIRTY
+    with _MODEL_OPERATION_LOCK:
+        _prepare_slot_for_model_run()
+        try:
+            state = graph.compile().invoke({
+                "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                "steps": [],
+                "turns": 0,
+                "result": None,
+            })
+        finally:
+            _SLOT_CACHE_DIRTY = True
     if state.get("result") is None:
         raise AgentError(f"Gemma 經過 {max_steps} 步仍未完成任務，請重試")
     return {**state["result"], "steps": state["steps"]}

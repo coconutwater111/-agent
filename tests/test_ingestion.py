@@ -1584,8 +1584,9 @@ class IngestionTests(unittest.TestCase):
                 "responsibility_basis": "課程規劃", "uncertainty": "仍需人工覆核",
             }, "a5"),
         ])
-        with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
-            result = agent.assign(record["doc_id"])
+        with patch.object(agent, "_prepare_slot_for_model_run"):
+            with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
+                result = agent.assign(record["doc_id"])
 
         self.assertEqual(result["evidence"], SAMPLE_TEXT[:20])
         self.assertEqual(result["recipient"], "教務處／課務組")
@@ -1629,8 +1630,9 @@ class IngestionTests(unittest.TestCase):
                 "uncertainty": "職掌有重疊，需人工確認",
             }, "a3"),
         ])
-        with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
-            result = agent.assign(record["doc_id"])
+        with patch.object(agent, "_prepare_slot_for_model_run"):
+            with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
+                result = agent.assign(record["doc_id"])
 
         self.assertIn("名錄待確認事項：", result["uncertainty"])
         self.assertIn("正式分文須確認", result["uncertainty"])
@@ -1658,8 +1660,9 @@ class IngestionTests(unittest.TestCase):
                 "uncertainty": "名錄候選不足，需人工確認。",
             }, "a3"),
         ])
-        with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
-            result = agent.assign(record["doc_id"])
+        with patch.object(agent, "_prepare_slot_for_model_run"):
+            with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
+                result = agent.assign(record["doc_id"])
 
         self.assertEqual(result["recipient"], "")
         self.assertEqual(result["responsibility_basis"], "")

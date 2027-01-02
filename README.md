@@ -28,22 +28,13 @@
 
 ### llama-server Slot prompt cache
 
-`agent.clear_cache()` 會以官方原生介面 `POST /slots/{id_slot}?action=erase` 清除指定 slot 的 prompt cache。預設 `CACHE_URL` 是 `http://localhost:8080/slots/0?action=erase`，可用環境變數覆寫；它與 OpenAI 相容 API 的 `MODEL_URL`（預設包含 `/v1`）及 `MODEL_NAME` 分開設定。若使用 router mode 或不同 slot，請將 `CACHE_URL` 設為該伺服器要求的完整 erase URL。
+背景初分與公文問答共用一把 process 內鎖，鎖涵蓋整個模型工具流程，不只是單次 HTTP 請求。每次模型任務開始前，若程式追蹤到 slot 狀態未知或自上次 erase 後曾送過模型請求，就先檢查再清除；程式啟動時狀態視為未知。成功 erase 後才標記為乾淨；每次模型任務結束或失敗後都標記為可能含有前一任務的 prompt。llama-server 的 slot 狀態 API 沒有文件化的「cache 是否非空」欄位，因此是否需要清除由這個程式內 dirty 狀態決定，不從不存在的 server 欄位推測。
 
-只可在已確認目標 slot 閒置後，由可信任的本機程式碼明確呼叫；helper 不會檢查或保留 slot，也沒有公開 Web API，且不會在一般推論後自動執行。不要在任何請求仍使用該 slot 時清除，以免干擾並行推論。此操作只清目標 slot 的 prompt cache，不會釋出或修復活動請求所需的 KV capacity。`--slot-save-path` 是 llama-server 儲存／還原 slot cache 檔案的伺服器端目錄設定；erase 不需要它，它也不是 API base URL 或模型 ID。
+檢查使用官方 `GET /props?model={MODEL_NAME}` 的 `total_slots`，必須等於 1；再讀 `GET /slots?model={MODEL_NAME}`，必須只回傳一個 slot，`id` 必須等於 `CACHE_SLOT_ID`（預設 0），而 `is_processing` 必須明確為 `false`。只有這些檢查通過才呼叫 `POST /slots/{id_slot}?action=erase&model={MODEL_NAME}`，並驗證回應的 `id_slot` 與 `n_erased`。`/props`、`/slots` 不可讀、回應格式不符、多 slot、slot 忙碌或 erase 失敗時，該任務停止，下一個模型提示不會送出。這些檢查、erase 與整個 Agent 操作都受同一把 process 內鎖保護，避免本程式的分類、問答及背景工作互相競態；目前 `start.bat` 使用 Uvicorn 單一 worker，不可改成多 worker 或同時啟動多個 app instance 共用模型服務。模型服務仍須只供此程式使用。
 
-目前背景初分不會在兩份公文之間自動檢查或清除 slot。自動清除需要能確認實際模型 server 的 slot 狀態、避免同一 slot 被其他請求共用，並確認 server 的共享 RAM prompt-cache 設定；狀態無法確認時不可盲目 erase 或繼續送下一份。單一 slot 的 erase 也不能視為清除 server 的共享 RAM cache，或修復活動請求的 KV capacity。
+單一 slot 是必要條件：使用 `start_gemma.bat` 時已設定 `--parallel 1 --cache-ram 0`。目前 WSL `llama serve` 顯示 4 slots 時，請自行停止並以相同模型／其他參數重新啟動，加上 `--parallel 1 --cache-ram 0`（或將 `LLAMA_ARG_N_PARALLEL` 設為 `1`，且移除覆蓋它的 `--parallel 4`／`-np 4`）；本次程式修改不會操作或重啟 WSL 服務。啟動後可用 `/props` 確認 `total_slots` 為 1、`/slots` 確認只有一個 slot。`--cache-ram 0` 關閉 server 共用的 RAM prompt cache；不要啟用 `--cache-disk`，因為此流程不清理磁碟 prompt cache。
 
-Windows `cmd` 可用 `set "CACHE_URL=http://localhost:8080/slots/0?action=erase"`，WSL 可用 `export CACHE_URL=http://localhost:8080/slots/0?action=erase`。確認 slot 閒置後，從可信任的本機 Python 程式明確呼叫：
-
-```python
-from agent import clear_cache
-
-result = clear_cache()
-print(result)  # llama-server returns e.g. {"id_slot": 0, "n_erased": 1745}
-```
-
-成功時回傳 llama-server 的 JSON；HTTP 錯誤會由 `raise_for_status()` 明確拋出。參考 [llama.cpp server API 文件](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) 的 Slot Save/Restore/Erase 章節。
+`MODEL_SERVER_URL` 預設由 `MODEL_URL` 移除結尾 `/v1` 得出；`SLOTS_URL` 預設為 `{MODEL_SERVER_URL}/slots`，`CACHE_URL` 預設為 `{SLOTS_URL}/{CACHE_SLOT_ID}?action=erase`。router mode 的呼叫會帶 `model=MODEL_NAME`；自訂端點時可分別設定這些環境變數，且狀態與 erase URL 必須指向同一服務及同一 slot。`agent.clear_cache()` 也會先驗證單 slot 與 idle 狀態，不是公開 Web API。erase 只清指定 slot 的 prompt cache，不會釋放或修復活動請求的 KV capacity；`--slot-save-path` 是 slot cache 檔案目錄設定，與 erase 無關。參考 [llama.cpp server API 文件](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) 的 `/props`、`/slots` 與 Slot Save/Restore/Erase 章節。
 
 ### 收文匯入（Story 1A）
 
