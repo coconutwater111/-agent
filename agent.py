@@ -43,6 +43,11 @@ class AgentError(RuntimeError):
     """agent 沒辦法完成時丟出，訊息會顯示在畫面上。"""
 
 
+def _http_error_detail(response: httpx.Response) -> str:
+    detail = " ".join(response.text.split())
+    return f"；服務回應：{detail[:200]}" if detail else ""
+
+
 def _assert_single_idle_slot() -> None:
     params = {"model": MODEL_NAME}
     try:
@@ -54,7 +59,8 @@ def _assert_single_idle_slot() -> None:
         slots = slots_response.json()
     except httpx.HTTPStatusError as error:
         raise AgentError(
-            f"無法確認 llama-server slot 狀態（HTTP {error.response.status_code}）；"
+            f"無法確認 llama-server slot 狀態（HTTP {error.response.status_code}）"
+            f"{_http_error_detail(error.response)}；"
             "已停止送出模型請求。"
         ) from error
     except (httpx.HTTPError, ValueError) as error:
@@ -90,7 +96,8 @@ def _post_cache_erase() -> dict:
         result = response.json()
     except httpx.HTTPStatusError as error:
         raise AgentError(
-            f"llama-server slot cache 清除失敗（HTTP {error.response.status_code}）；"
+            f"llama-server slot cache 清除失敗（HTTP {error.response.status_code}）"
+            f"{_http_error_detail(error.response)}；"
             "已停止送出模型請求。"
         ) from error
     except (httpx.HTTPError, ValueError) as error:

@@ -204,8 +204,10 @@ def _snapshot_payload(result, ingested, authorization) -> dict | None:
 def _ensure_target_schema(database: Path) -> None:
     configured_database = data.DB
     ready_before = set(data._SCHEMA_READY)
+    target_key = str(database.resolve())
     try:
         data.DB = database
+        data._SCHEMA_READY.discard(target_key)
         data.ensure_schema()
     finally:
         data.DB = configured_database

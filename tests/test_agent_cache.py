@@ -181,6 +181,30 @@ class AgentCacheTests(unittest.TestCase):
         model.assert_not_called()
         self.assertTrue(agent._SLOT_CACHE_DIRTY)
 
+    def test_erase_http_error_is_reported_and_prompt_is_not_sent(self):
+        response = agent.httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "This server does not support slots action. Start it with `--slot-save-path`"
+                }
+            },
+            request=agent.httpx.Request("POST", agent.CACHE_URL),
+        )
+        with patch.object(agent.httpx, "get", side_effect=self.slot_responses()):
+            with patch.object(agent.httpx, "post", return_value=response):
+                with patch.object(agent, "call_model") as model:
+                    with self.assertRaisesRegex(
+                        agent.AgentError, "--slot-save-path"
+                    ):
+                        agent._run_tool_agent(
+                            "system", "user", [],
+                            lambda *_: ({"ok": True}, "done", {"ok": True}), {},
+                        )
+
+        model.assert_not_called()
+        self.assertTrue(agent._SLOT_CACHE_DIRTY)
+
     def test_clean_slot_state_skips_redundant_preflight(self):
         agent._SLOT_CACHE_DIRTY = False
         with patch.object(agent.httpx, "get") as get:

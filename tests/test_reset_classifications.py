@@ -8,6 +8,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import agent
 import data
 import reset_classifications
 
@@ -213,6 +214,154 @@ class ClassificationResetTests(unittest.TestCase):
             2,
         )
         connection.close()
+
+    def test_reset_forces_additive_migration_when_target_schema_is_cached(self):
+        data._SCHEMA_READY.add(str(self.database.resolve()))
+
+        result = reset_classifications.reset_database(self.database)
+
+        self.assertEqual(result.documents_reset, 2)
+        connection = sqlite3.connect(self.database)
+        columns = {row[1] for row in connection.execute("pragma table_info(results)")}
+        current = connection.execute(
+            "select recipient, department, division from results where doc_id = 'D007'"
+        ).fetchone()
+        authorization = connection.execute(
+            "select decision, classification_status from agent_access_authorizations where doc_id = 'D007'"
+        ).fetchone()
+        connection.close()
+        self.assertTrue({"department", "division"} <= columns)
+        self.assertEqual(current, (None, None, None))
+        self.assertEqual(authorization, ("pending", "pending"))
+        self.assertEqual(data.pending_authorized_classification_ids(), [])
+
+    def test_reset_clears_stale_results_and_error_runs_to_individual_authorization(self):
+        stale_ids = [f"stale-{index}" for index in range(4)]
+        error_ids = [f"error-{index}" for index in range(7)]
+        stale_recipient = "已廢止處室／舊組"
+        self.assertNotIn(stale_recipient, data.UNITS)
+        connection = sqlite3.connect(self.database)
+        for doc_id in stale_ids:
+            connection.execute(
+                """insert into results (
+                       doc_id, recipient, topic, action, reason, steps, sent_to,
+                       evidence, responsibility_basis, uncertainty
+                   ) values (?, ?, '課程教學', '要辦理', '舊建議', '[]', ?, '舊證據', '舊職掌', '待確認')""",
+                (doc_id, stale_recipient, "既有收件值"),
+            )
+        original_files = {}
+        for index, doc_id in enumerate(error_ids):
+            original = self.root / f"{doc_id}.txt"
+            original_text = f"原始公文與 OCR 內容 {index}"
+            original.write_text(original_text, encoding="utf-8")
+            original_files[doc_id] = (original, hashlib.sha256(original.read_bytes()).hexdigest())
+            connection.execute(
+                """insert into ingested_documents (
+                       doc_id, sha256, original_filename, stored_path, file_type,
+                       subject, issuer, doc_no, date, page_count, page_texts, text,
+                       ingestion_status, status_detail, classification_status,
+                       classification_detail, created_at
+                   ) values (?, ?, ?, ?, 'txt', ?, '發文機關', ?, '2026-01-01', 1,
+                             ?, ?, 'ready', '', 'error', 'cache erase HTTP 400',
+                             '2026-01-01T00:00:00+00:00')""",
+                (
+                    doc_id,
+                    hashlib.sha256(f"{doc_id}-{index}".encode()).hexdigest(),
+                    original.name,
+                    str(original),
+                    f"錯誤公文 {index}",
+                    f"文號-{index}",
+                    json.dumps([original_text], ensure_ascii=False),
+                    original_text,
+                ),
+            )
+        connection.commit()
+        connection.close()
+
+        data.ensure_schema()
+        connection = sqlite3.connect(self.database)
+        connection.execute(
+            """update agent_access_authorizations
+               set decision = 'allowed', actor = 'reviewer', reason = '已確認',
+                   decided_at = '2026-01-02T00:00:00+00:00'
+               where doc_id in ({})""".format(
+                ",".join("?" for _ in stale_ids + error_ids)
+            ),
+            (*stale_ids, *error_ids),
+        )
+        connection.execute(
+            "update ingested_documents set ai_processing_allowed = 1 where doc_id like 'error-%'"
+        )
+        connection.commit()
+        connection.close()
+
+        with patch.object(agent, "assign") as assign:
+            reset_classifications.reset_database(self.database)
+
+        assign.assert_not_called()
+        connection = sqlite3.connect(self.database)
+        connection.row_factory = sqlite3.Row
+        reset_results = {
+            row["doc_id"]: row["recipient"]
+            for row in connection.execute(
+                "select doc_id, recipient from results where doc_id like 'stale-%'"
+            )
+        }
+        reset_ingested = {
+            row["doc_id"]: dict(row)
+            for row in connection.execute(
+                "select doc_id, text, page_texts, classification_status, ai_processing_allowed from ingested_documents where doc_id like 'error-%'"
+            )
+        }
+        reset_authorizations = {
+            row["doc_id"]: (row["decision"], row["classification_status"])
+            for row in connection.execute(
+                """select doc_id, decision, classification_status
+                   from agent_access_authorizations
+                   where doc_id like 'stale-%' or doc_id like 'error-%'"""
+            )
+        }
+        archived_count = connection.execute(
+            """select count(*) from legacy_classification_snapshots
+               where doc_id like 'stale-%' or doc_id like 'error-%'"""
+        ).fetchone()[0]
+        snapshots = {
+            row["doc_id"]: json.loads(row["payload"])
+            for row in connection.execute(
+                """select doc_id, payload from legacy_classification_snapshots
+                   where doc_id like 'stale-%' or doc_id like 'error-%'"""
+            )
+        }
+        connection.close()
+
+        self.assertEqual(set(reset_results), set(stale_ids))
+        self.assertTrue(all(recipient is None for recipient in reset_results.values()))
+        self.assertEqual(set(reset_ingested), set(error_ids))
+        self.assertTrue(all(
+            row["classification_status"] == "pending"
+            and row["ai_processing_allowed"] == 0
+            and row["text"] == json.loads(row["page_texts"])[0]
+            for row in reset_ingested.values()
+        ))
+        self.assertEqual(
+            reset_authorizations,
+            {doc_id: ("pending", "pending") for doc_id in stale_ids + error_ids},
+        )
+        self.assertEqual(archived_count, len(stale_ids) + len(error_ids))
+        self.assertEqual(
+            {
+                doc_id: snapshots[doc_id]["results"]["recipient"]
+                for doc_id in stale_ids
+            },
+            {doc_id: stale_recipient for doc_id in stale_ids},
+        )
+        self.assertTrue(all(
+            snapshots[doc_id]["ingested"]["classification_status"] == "error"
+            for doc_id in error_ids
+        ))
+        self.assertEqual(data.pending_authorized_classification_ids(), [])
+        for original, digest in original_files.values():
+            self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(), digest)
 
     def test_cli_refuses_to_mutate_without_exact_path_confirmation(self):
         original_bytes = self.database.read_bytes()
