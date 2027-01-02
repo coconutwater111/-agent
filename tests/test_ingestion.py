@@ -17,6 +17,7 @@ import auth
 import data
 import ingestion
 import manage_accounts
+import unit_directory
 
 
 SAMPLE_TEXT = (
@@ -199,7 +200,7 @@ class IngestionTests(unittest.TestCase):
         def fake_assign(doc_id):
             assignments.append(doc_id)
             return {
-                "recipient": "教學組長",
+                "recipient": "教務處／教學發展中心",
                 "topic": "課程教學",
                 "action": "要辦理",
                 "reason": "文件說明課業輔導作業。",
@@ -256,7 +257,7 @@ class IngestionTests(unittest.TestCase):
     def test_batch_import_accepts_multiple_files_and_reports_unsupported_file(self):
         self.authorize("documents:read_all", "documents:ingest", "documents:classify")
         fake_result = {
-            "recipient": "教學組長",
+            "recipient": "教務處／教學發展中心",
             "topic": "課程教學",
             "action": "要辦理",
             "reason": "文件說明課業輔導作業。",
@@ -344,7 +345,7 @@ class IngestionTests(unittest.TestCase):
         self.authorize("documents:read_all", "documents:ingest", "documents:classify")
         payload = SAMPLE_TEXT.encode("utf-8")
         result = {
-            "recipient": "教學組長",
+            "recipient": "教務處／教學發展中心",
             "topic": "課程教學",
             "action": "要辦理",
             "reason": "文件說明課業輔導作業。",
@@ -409,7 +410,7 @@ class IngestionTests(unittest.TestCase):
         mocked.assert_not_called()
 
         result = {
-            "recipient": "教學組長",
+            "recipient": "教務處／教學發展中心",
             "topic": "課程教學",
             "action": "要辦理",
             "reason": "文件事項",
@@ -470,7 +471,7 @@ class IngestionTests(unittest.TestCase):
         incomplete, _ = ingestion.ingest("short.txt", "內容太短".encode("utf-8"))
         self.allow_in_database(incomplete["doc_id"])
         fake_result = {
-            "recipient": "教學組長", "topic": "課程教學", "action": "要辦理",
+            "recipient": "教務處／教學發展中心", "topic": "課程教學", "action": "要辦理",
             "reason": "依據原文", "evidence": SAMPLE_TEXT[:20],
             "responsibility_basis": "課業輔導", "uncertainty": "建議人工覆核",
             "steps": [],
@@ -538,15 +539,15 @@ class IngestionTests(unittest.TestCase):
 
     def test_assignment_groups_and_status_polling_are_scoped_and_compact(self):
         self.authorize("documents:read_all")
-        data.save("D007", recipient="教學組長")
-        data.save("D009", recipient="註冊組長", sent_to="註冊組長")
+        data.save("D007", recipient="教務處／教學發展中心")
+        data.save("D009", recipient="教務處／註冊組", sent_to="教務處／註冊組")
         listing = self.client.get("/api/data")
         self.assertEqual(listing.status_code, 200, listing.text)
         groups = {item["unit"]: item for item in listing.json()["groups"]}
-        self.assertEqual(groups["教學組長"]["awaiting_count"], 1)
-        self.assertEqual(groups["教學組長"]["confirmed_count"], 0)
-        self.assertEqual(groups["註冊組長"]["awaiting_count"], 0)
-        self.assertEqual(groups["註冊組長"]["confirmed_count"], 1)
+        self.assertEqual(groups["教務處／教學發展中心"]["awaiting_count"], 1)
+        self.assertEqual(groups["教務處／教學發展中心"]["confirmed_count"], 0)
+        self.assertEqual(groups["教務處／註冊組"]["awaiting_count"], 0)
+        self.assertEqual(groups["教務處／註冊組"]["confirmed_count"], 1)
 
         imported, _ = ingestion.ingest("private.txt", SAMPLE_TEXT.encode("utf-8"))
         status = self.client.get("/api/classification-status")
@@ -555,6 +556,37 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(item["classification_status"], "pending")
         self.assertNotIn("text", item)
         self.assertNotIn(SAMPLE_TEXT, status.text)
+
+    def test_api_targets_only_directory_units_and_leaves_legacy_values_unmapped(self):
+        self.authorize("documents:read_all")
+        data.save("D007", recipient="教學組長", topic="課程教學", reason="舊版建議")
+
+        listing = self.client.get("/api/data")
+        payload = listing.json()
+        self.assertEqual(listing.status_code, 200, listing.text)
+        self.assertEqual(payload["units"], list(data.UNITS))
+        self.assertNotIn("教學組長", payload["units"])
+        self.assertEqual({group["unit"] for group in payload["groups"]}, set(data.UNITS))
+        self.assertEqual(data.get_doc("D007")["recipient"], "教學組長")
+
+        with self.assertRaisesRegex(ValueError, "recipient must be a configured unit"):
+            data.record_review(
+                "D007",
+                decision="reassign",
+                recipient="教學組長",
+                actor="reviewer",
+                reason="must use a current unit",
+            )
+
+    def test_legacy_teacher_scope_can_read_only_its_exactly_assigned_documents(self):
+        data.save("D007", sent_to="教學組長")
+        with patch.object(agent, "_run_tool_agent", return_value={
+            "answer": "ok", "found": False, "sources": [], "steps": [],
+        }) as run_agent:
+            result = agent.ask("教學組長", "請問公文內容？", allowed_doc_ids={"D007"})
+
+        self.assertFalse(result["found"])
+        self.assertEqual(run_agent.call_args.args[1], "老師的問題：請問公文內容？")
 
     def test_legacy_document_without_ingestion_clearance_cannot_be_sent_to_model(self):
         self.authorize("documents:read_all", "documents:classify")
@@ -599,6 +631,7 @@ class IngestionTests(unittest.TestCase):
 
     def test_agent_authorization_queue_includes_existing_documents_and_requires_full_staff_access(self):
         self.authorize("documents:read_all", "documents:classify")
+        data.save("D007", recipient="教務處／教學發展中心", topic="課程教學", reason="既有建議")
         response = self.client.get("/api/agent-authorizations")
         self.assertEqual(response.status_code, 200, response.text)
         items = response.json()["items"]
@@ -612,7 +645,7 @@ class IngestionTests(unittest.TestCase):
 
     def test_existing_suggestion_requires_authorization_but_is_not_reclassified(self):
         self.authorize("documents:read_all", "documents:classify")
-        data.save("D007", recipient="教學組長", topic="課程教學", reason="既有建議")
+        data.save("D007", recipient="教務處／教學發展中心", topic="課程教學", reason="既有建議")
         with patch.object(agent, "assign") as mocked:
             response = self.decide_access(["D007"])
         self.assertEqual(response.status_code, 200, response.text)
@@ -631,7 +664,7 @@ class IngestionTests(unittest.TestCase):
         app.app.state.auth_provider = _TestProvider(auth.Principal(
             subject="scoped-user",
             permissions=frozenset({"documents:read_assigned", "documents:classify"}),
-            person="教學組長",
+            person="教務處／教學發展中心",
             document_ids=frozenset(),
         ))
         read = self.client.get(f"/api/docs/{doc_id}")
@@ -688,7 +721,7 @@ class IngestionTests(unittest.TestCase):
             files=[("files", ("repeat.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
         ).json()["documents"][0]
         result = {
-            "recipient": "教學組長", "topic": "課程教學", "action": "要辦理",
+            "recipient": "教務處／教學發展中心", "topic": "課程教學", "action": "要辦理",
             "reason": "依據原文", "evidence": SAMPLE_TEXT[:20],
             "responsibility_basis": "課業輔導", "uncertainty": "建議人工覆核",
             "steps": [],
@@ -892,7 +925,7 @@ class IngestionTests(unittest.TestCase):
     def test_imported_document_cannot_be_formally_sent_without_authentication(self):
         record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))
         response = self.client.post(
-            f"/api/docs/{record['doc_id']}/send", json={"to": "教學組長"}
+            f"/api/docs/{record['doc_id']}/send", json={"to": "教務處／教學發展中心"}
         )
         self.assertEqual(response.status_code, 403)
         self.assertIsNone(data.get_doc(record["doc_id"])["sent_to"])
@@ -902,7 +935,7 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertNotIn("docs", response.json())
         answer = self.client.post(
-            "/api/ask", json={"person": "教學組長", "question": "請列出公文內容"}
+            "/api/ask", json={"person": "教務處／教學發展中心", "question": "請列出公文內容"}
         )
         self.assertEqual(answer.status_code, 401)
         self.assertNotIn(SAMPLE_TEXT, answer.text)
@@ -1159,8 +1192,8 @@ class IngestionTests(unittest.TestCase):
         self.assertIsNone(data.get_account("expired-write"))
 
     def test_admin_role_gate_teacher_scope_and_csrf_protected_question(self):
-        data.save("D007", sent_to="教學組長")
-        data.save("D009", sent_to="註冊組長")
+        data.save("D007", sent_to="教務處／教學發展中心")
+        data.save("D009", sent_to="教務處／註冊組")
         self.create_account()
         self.login_account()
         with patch.object(agent, "ask", return_value={
@@ -1169,10 +1202,10 @@ class IngestionTests(unittest.TestCase):
             admin_answer = self.client.post(
                 "/api/ask",
                 headers=self.csrf_headers(),
-                json={"person": "教學組長", "question": "該單位收到哪些公文？"},
+                json={"person": "教務處／教學發展中心", "question": "該單位收到哪些公文？"},
             )
         self.assertEqual(admin_answer.status_code, 200, admin_answer.text)
-        ask.assert_called_once_with("教學組長", "該單位收到哪些公文？", allowed_doc_ids={"D007"})
+        ask.assert_called_once_with("教務處／教學發展中心", "該單位收到哪些公文？", allowed_doc_ids={"D007"})
         invalid_admin_target = self.client.post(
             "/api/ask",
             headers=self.csrf_headers(),
@@ -1183,9 +1216,9 @@ class IngestionTests(unittest.TestCase):
 
         created = auth.create_account(
             "teacher-one", "test-teacher-secret-123", "teacher",
-            "教學組長", created_by="admin",
+            "教務處／教學發展中心", created_by="admin",
         )
-        self.assertEqual(created["person"], "教學組長")
+        self.assertEqual(created["person"], "教務處／教學發展中心")
         self.login_account("teacher-one", "test-teacher-secret-123")
         ids = {document["id"] for document in self.client.get("/api/data").json()["docs"]}
         self.assertIn("D007", ids)
@@ -1203,14 +1236,14 @@ class IngestionTests(unittest.TestCase):
         denied_review = self.client.post(
             "/api/docs/D007/review",
             headers=headers,
-            json={"decision": "confirm", "recipient": "教學組長", "reason": "test"},
+            json={"decision": "confirm", "recipient": "教務處／教學發展中心", "reason": "test"},
         )
         self.assertEqual(denied_review.status_code, 403)
         self.assertNotIn(SAMPLE_TEXT, denied_review.text)
         spoof = self.client.post(
             "/api/ask",
             headers=headers,
-            json={"person": "註冊組長", "question": "讀其他人的公文"},
+            json={"person": "教務處／註冊組", "question": "讀其他人的公文"},
         )
         self.assertEqual(spoof.status_code, 403)
         with patch.object(agent, "ask", return_value={
@@ -1219,10 +1252,10 @@ class IngestionTests(unittest.TestCase):
             own = self.client.post(
                 "/api/ask",
                 headers=headers,
-                json={"person": "教學組長", "question": "我的公文呢？"},
+                json={"person": "教務處／教學發展中心", "question": "我的公文呢？"},
             )
         self.assertEqual(own.status_code, 200, own.text)
-        ask.assert_called_once_with("教學組長", "我的公文呢？", allowed_doc_ids=None)
+        ask.assert_called_once_with("教務處／教學發展中心", "我的公文呢？", allowed_doc_ids=None)
 
     def test_login_rate_limit_applies_to_ip_and_account(self):
         self.create_account()
@@ -1246,11 +1279,11 @@ class IngestionTests(unittest.TestCase):
         self.assertNotIn(SAMPLE_TEXT, response.text)
 
     def test_teacher_reads_only_own_received_documents_and_cannot_spoof_person(self):
-        data.save("D007", sent_to="教學組長")
-        data.save("D009", sent_to="註冊組長")
+        data.save("D007", sent_to="教務處／教學發展中心")
+        data.save("D009", sent_to="教務處／註冊組")
         principal = self.authorize(
             "documents:read_assigned",
-            person="教學組長",
+            person="教務處／教學發展中心",
             document_ids=frozenset({"D007", "D009"}),
         )
         listing = self.client.get("/api/data")
@@ -1260,16 +1293,16 @@ class IngestionTests(unittest.TestCase):
         self.assertNotIn("D009", ids)
 
         spoof = self.client.post(
-            "/api/ask", json={"person": "註冊組長", "question": "讀其他人的公文"}
+            "/api/ask", json={"person": "教務處／註冊組", "question": "讀其他人的公文"}
         )
         self.assertEqual(spoof.status_code, 403)
 
         with patch.object(agent, "ask", return_value={"answer": "ok", "found": False, "sources": []}) as ask:
             own = self.client.post(
-                "/api/ask", json={"person": "教學組長", "question": "我的公文呢？"}
+                "/api/ask", json={"person": "教務處／教學發展中心", "question": "我的公文呢？"}
             )
         self.assertEqual(own.status_code, 200, own.text)
-        ask.assert_called_once_with("教學組長", "我的公文呢？", allowed_doc_ids={"D007", "D009"})
+        ask.assert_called_once_with("教務處／教學發展中心", "我的公文呢？", allowed_doc_ids={"D007", "D009"})
         self.assertEqual(principal.subject, "test-subject")
 
     def test_authenticated_but_unauthorized_cannot_list_or_assign(self):
@@ -1359,7 +1392,7 @@ class IngestionTests(unittest.TestCase):
 
     def test_review_actions_require_permission_reason_and_keep_original_suggestion(self):
         fake_result = {
-            "recipient": "教學組長",
+            "recipient": "教務處／教學發展中心",
             "topic": "課程教學",
             "action": "要辦理",
             "reason": "初分理由",
@@ -1390,7 +1423,7 @@ class IngestionTests(unittest.TestCase):
         ))
         denied = self.client.post(
             f"/api/docs/{doc_id}/review",
-            json={"decision": "confirm", "recipient": "教學組長", "reason": "確認"},
+            json={"decision": "confirm", "recipient": "教務處／教學發展中心", "reason": "確認"},
         )
         self.assertEqual(denied.status_code, 403)
         self.assertIsNone(data.get_doc(doc_id)["sent_to"])
@@ -1403,8 +1436,8 @@ class IngestionTests(unittest.TestCase):
         )
         app.app.state.auth_provider = _TestProvider(reviewer)
         for decision, recipient, reason in [
-            ("confirm", "教學組長", "確認 AI 建議"),
-            ("reassign", "註冊組長", "依權責改派"),
+            ("confirm", "教務處／教學發展中心", "確認 AI 建議"),
+            ("reassign", "教務處／註冊組", "依權責改派"),
             ("reject", None, "拒絕不適用的建議"),
         ]:
             response = self.client.post(
@@ -1414,7 +1447,7 @@ class IngestionTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
 
         final = data.get_doc(doc_id)
-        self.assertEqual(final["recipient"], "教學組長")
+        self.assertEqual(final["recipient"], "教務處／教學發展中心")
         self.assertIsNone(final["sent_to"])
         self.assertEqual(final["review_status"], "rejected")
         connection = data._connect()
@@ -1424,9 +1457,9 @@ class IngestionTests(unittest.TestCase):
         ).fetchall()
         connection.close()
         self.assertEqual([row["decision"] for row in events], ["confirm", "reassign", "reject"])
-        self.assertTrue(all(row["original_suggestion"] == "教學組長" for row in events))
+        self.assertTrue(all(row["original_suggestion"] == "教務處／教學發展中心" for row in events))
         self.assertEqual([row["selected_recipient"] for row in events],
-                         ["教學組長", "註冊組長", None])
+                         ["教務處／教學發展中心", "教務處／註冊組", None])
         self.assertTrue(all(row["actor"] == "verified-test-reviewer" for row in events))
         self.assertEqual([row["reason"] for row in events],
                          ["確認 AI 建議", "依權責改派", "拒絕不適用的建議"])
@@ -1438,7 +1471,7 @@ class IngestionTests(unittest.TestCase):
         data.update_ingested_status(doc_id, classification_status="classified")
         data.save(
             doc_id,
-            recipient="教學組長",
+            recipient="教務處／教學發展中心",
             topic="課程教學",
             action="要辦理",
             reason="依建議內容及職掌初分",
@@ -1448,7 +1481,7 @@ class IngestionTests(unittest.TestCase):
         )
 
         suggestion = data.get_doc(doc_id)
-        self.assertEqual(suggestion["recipient"], "教學組長")
+        self.assertEqual(suggestion["recipient"], "教務處／教學發展中心")
         self.assertIsNone(suggestion["sent_to"])
         self.assertEqual(suggestion["review_status"], "pending")
 
@@ -1457,7 +1490,7 @@ class IngestionTests(unittest.TestCase):
         )
         unauthenticated_review = self.client.post(
             f"/api/docs/{doc_id}/review",
-            json={"decision": "confirm", "recipient": "教學組長", "reason": "確認"},
+            json={"decision": "confirm", "recipient": "教務處／教學發展中心", "reason": "確認"},
         )
         self.assertEqual(unauthenticated_original.status_code, 401)
         self.assertEqual(unauthenticated_review.status_code, 401)
@@ -1466,7 +1499,7 @@ class IngestionTests(unittest.TestCase):
 
         auth.create_account(
             "teacher-reader", "test-teacher-reader-secret", "teacher",
-            "註冊組長", created_by="test-setup",
+            "教務處／註冊組", created_by="test-setup",
         )
         auth.create_account(
             "review-clerk", "test-review-clerk-secret", "clerk",
@@ -1479,7 +1512,7 @@ class IngestionTests(unittest.TestCase):
         forbidden_review = self.client.post(
             f"/api/docs/{doc_id}/review",
             headers=self.csrf_headers(),
-            json={"decision": "confirm", "recipient": "教學組長", "reason": "確認"},
+            json={"decision": "confirm", "recipient": "教務處／教學發展中心", "reason": "確認"},
         )
         self.assertEqual(out_of_scope_original.status_code, 404)
         self.assertEqual(forbidden_review.status_code, 403)
@@ -1492,7 +1525,7 @@ class IngestionTests(unittest.TestCase):
         csrf = self.csrf_headers()
         missing_csrf = self.client.post(
             f"/api/docs/{doc_id}/review",
-            json={"decision": "confirm", "recipient": "教學組長", "reason": "確認"},
+            json={"decision": "confirm", "recipient": "教務處／教學發展中心", "reason": "確認"},
         )
         self.assertEqual(missing_csrf.status_code, 403)
         self.assertIsNone(data.get_doc(doc_id)["sent_to"])
@@ -1500,11 +1533,11 @@ class IngestionTests(unittest.TestCase):
         confirmed = self.client.post(
             f"/api/docs/{doc_id}/review",
             headers=csrf,
-            json={"decision": "confirm", "recipient": "教學組長", "reason": "承辦權責確認"},
+            json={"decision": "confirm", "recipient": "教務處／教學發展中心", "reason": "承辦權責確認"},
         )
         self.assertEqual(confirmed.status_code, 200, confirmed.text)
         final = data.get_doc(doc_id)
-        self.assertEqual(final["sent_to"], "教學組長")
+        self.assertEqual(final["sent_to"], "教務處／教學發展中心")
         self.assertEqual(final["review_status"], "confirmed")
         self.assertEqual(data.original_path(doc_id).read_bytes(), SAMPLE_TEXT.encode("utf-8"))
         connection = data._connect()
@@ -1516,9 +1549,9 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(event["decision"], "confirm")
 
     def test_legacy_send_endpoint_cannot_bypass_review_audit(self):
-        data.save("D007", recipient="教學組長", topic="課程教學", action="要辦理", reason="建議")
+        data.save("D007", recipient="教務處／教學發展中心", topic="課程教學", action="要辦理", reason="建議")
         self.authorize("documents:review", document_ids=frozenset({"D007"}))
-        response = self.client.post("/api/docs/D007/send", json={"to": "註冊組長"})
+        response = self.client.post("/api/docs/D007/send", json={"to": "教務處／註冊組"})
         self.assertEqual(response.status_code, 403)
         self.assertIsNone(data.get_doc("D007")["sent_to"])
 
@@ -1534,30 +1567,103 @@ class IngestionTests(unittest.TestCase):
 
         replies = iter([
             call("finish_assignment", {
-                "recipient": "教學組長", "topic": "課程教學", "action": "要辦理",
+                "recipient": "教務處／課務組", "topic": "課程教學", "action": "要辦理",
                 "reason": "reason", "evidence": SAMPLE_TEXT[:20],
-                "responsibility_basis": "課業輔導", "uncertainty": "覆核",
+                "responsibility_basis": "課程規劃", "uncertainty": "覆核",
             }, "a1"),
             call("read_document", {"doc_id": record["doc_id"]}, "a2"),
+            call("search_responsibilities", {"query": "課程規劃"}, "a3"),
             call("finish_assignment", {
-                "recipient": "教學組長", "topic": "課程教學", "action": "要辦理",
+                "recipient": "教務處／註冊組", "topic": "課程教學", "action": "要辦理",
                 "reason": "reason", "evidence": "未出現在原文的引句",
-                "responsibility_basis": "課業輔導", "uncertainty": "覆核",
-            }, "a3"),
-            call("list_responsibilities", {}, "a4"),
+                "responsibility_basis": "大學部招生試務", "uncertainty": "覆核",
+            }, "a4"),
             call("finish_assignment", {
-                "recipient": "教學組長", "topic": "課程教學", "action": "要辦理",
+                "recipient": "教務處／課務組", "topic": "課程教學", "action": "要辦理",
                 "reason": "依據原文事項及職掌", "evidence": SAMPLE_TEXT[:20],
-                "responsibility_basis": "課業輔導", "uncertainty": "仍需人工覆核",
+                "responsibility_basis": "課程規劃", "uncertainty": "仍需人工覆核",
             }, "a5"),
         ])
         with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
             result = agent.assign(record["doc_id"])
 
         self.assertEqual(result["evidence"], SAMPLE_TEXT[:20])
-        self.assertEqual(result["responsibility_basis"], "課業輔導")
+        self.assertEqual(result["recipient"], "教務處／課務組")
+        self.assertEqual(result["responsibility_basis"], "課程規劃")
+        self.assertIn("來源名錄不是核定分文權責表", result["uncertainty"])
         self.assertEqual([step["ok"] for step in result["steps"]],
-                         [False, True, False, True, True])
+                         [False, True, True, False, True])
+
+    def test_routing_directory_is_unique_and_retrieval_stays_with_exact_units(self):
+        names = [unit.name for unit in unit_directory.UNIT_DIRECTORY]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(data.UNITS), set(unit_directory.UNIT_NAMES))
+        matches = unit_directory.search_units("國科會研究計畫展延結案")
+        self.assertIn("研究發展處／計畫業務服務中心", {unit.name for unit in matches})
+        self.assertTrue(all(unit.name in unit_directory.UNIT_BY_NAME for unit in matches))
+        self.assertFalse(any(not unit.routable for unit in matches))
+        self.assertEqual(unit_directory.search_units("ZXQJKP839"), [])
+
+    def test_source_uncertainty_is_preserved_in_runtime_assignment_result(self):
+        record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))
+
+        def call(name, arguments, call_id):
+            return {"tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+            }]}
+
+        replies = iter([
+            call("read_document", {"doc_id": record["doc_id"]}, "a1"),
+            call("search_responsibilities", {
+                "query": "科技服務組 ISMS 授權軟體 電腦教室",
+            }, "a2"),
+            call("finish_assignment", {
+                "recipient": "電子計算機中心／科技服務組",
+                "topic": "資訊",
+                "action": "要辦理",
+                "reason": "涉及授權軟體管理。",
+                "evidence": SAMPLE_TEXT[:20],
+                "responsibility_basis": "授權軟體",
+                "uncertainty": "職掌有重疊，需人工確認",
+            }, "a3"),
+        ])
+        with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
+            result = agent.assign(record["doc_id"])
+
+        self.assertIn("名錄待確認事項：", result["uncertainty"])
+        self.assertIn("正式分文須確認", result["uncertainty"])
+
+    def test_assignment_can_return_no_unit_when_directory_has_no_relevant_candidate(self):
+        record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))
+
+        def call(name, arguments, call_id):
+            return {"tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+            }]}
+
+        replies = iter([
+            call("read_document", {"doc_id": record["doc_id"]}, "a1"),
+            call("search_responsibilities", {"query": "青色蘋果基金"}, "a2"),
+            call("finish_assignment", {
+                "recipient": "",
+                "topic": "其他",
+                "action": "要辦理",
+                "reason": "名錄中沒有足夠依據對應單位。",
+                "evidence": SAMPLE_TEXT[:20],
+                "responsibility_basis": "",
+                "uncertainty": "名錄候選不足，需人工確認。",
+            }, "a3"),
+        ])
+        with patch.object(agent, "call_model", side_effect=lambda *_: next(replies)):
+            result = agent.assign(record["doc_id"])
+
+        self.assertEqual(result["recipient"], "")
+        self.assertEqual(result["responsibility_basis"], "")
+        self.assertIn("人工覆核", result["uncertainty"])
 
 
 if __name__ == "__main__":

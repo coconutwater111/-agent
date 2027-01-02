@@ -124,11 +124,11 @@
 <script>
 const CLERK = "文書組長";
 const $ = (s) => document.querySelector(s);
-let docs = [], people = [], groups = [], person = CLERK, docId = null, selectedUnit = null;
+let docs = [], units = [], groups = [], person = CLERK, docId = null, selectedUnit = null;
 let busy = false, query = "", queueFilter = "all", modelUrl = "", statusTimer = null, statusRequest = false;
 let viewMode = "units", authorizationQueue = [], selectedAuthorizationIds = new Set();
 let authorizationReason = "";
-let currentUser = null, askPerson = null;
+let currentUser = null, askUnit = null;
 const answers = {};  // 每個人的問答，重新整理就清空
 
 // 一律用文字節點放內容，公文裡就算有 HTML 也不會被執行
@@ -168,7 +168,7 @@ function say(text, error = false) {
 function clearAccountView() {
   currentUser = null;
   docs = [];
-  people = [];
+  units = [];
   groups = [];
   authorizationQueue = [];
   selectedAuthorizationIds.clear();
@@ -219,18 +219,18 @@ async function initializeApp() {
     currentUser = status.authenticated ? status : null;
     drawAuthControls();
     if (currentUser) {
-      ({ docs, people, groups } = await api("/api/data"));
+      ({ docs, units, groups } = await api("/api/data"));
       person = currentUser.role === "teacher" ? currentUser.person : CLERK;
       selectedUnit = null;
       modelUrl = currentUser.role === "teacher" ? "" : (await api("/api/model-info")).model_url;
       authorizationQueue = currentUser.role === "teacher"
         ? []
         : (await api("/api/agent-authorizations")).items;
-      if (!people.includes(askPerson)) askPerson = people[0] ?? null;
+      if (!units.includes(askUnit)) askUnit = units[0] ?? null;
       say("");
     } else {
       docs = [];
-      people = [];
+      units = [];
       groups = [];
       authorizationQueue = [];
       selectedAuthorizationIds.clear();
@@ -857,14 +857,16 @@ function draw() {
       el("strong", { textContent: d.subject }),
       el("span", { className: "muted", textContent: `${d.issuer}｜${d.date}` }),
       isStaff && el("span", { className: "muted", textContent:
-        d.sent_to ? `已傳給${d.sent_to}` :
+        d.sent_to ? (units.includes(d.sent_to) ? `已傳給${d.sent_to}` : `舊收件值（不在現行名錄）：${d.sent_to}`) :
           d.ingestion_status === "needs_ocr" ? "待 OCR" :
           d.ingestion_status === "incomplete" ? "資料不完整，需檢查" :
           d.classification_status === "processing" ? "排隊／初分中" :
           d.classification_status === "blocked" ? "需人工處理" :
           d.classification_status === "error" ? "初分失敗，可重試" :
           d.classification_status === "pending" ? "待初分" :
-          d.recipient ? `Agent 建議：${d.recipient}` : "還沒處理" }));
+          d.recipient ? (units.includes(d.recipient)
+            ? `Agent 建議：${d.recipient}` : `舊建議（不在現行名錄）：${d.recipient}`) :
+            d.classification_status === "classified" ? "初分未提出單位，需人工確認" : "還沒處理" }));
 
   if (isStaff) {
     const matches = (d) => {
@@ -940,14 +942,21 @@ function drawDoc() {
   let box = null;
   if (d.recipient || isStaff) {
     const select = el("select", { id: "review-recipient", ariaLabel: "覆核後收件單位" },
-      ...people.map((p) => el("option", { textContent: p })));
-    select.value = d.sent_to || d.recipient || people[0];
+      ...units.map((p) => el("option", { textContent: p })));
+    select.value = d.sent_to || d.recipient || units[0];
     box = el("div", { className: "box" },
       el("h3", { textContent: "Agent 的建議" }),
       d.recipient
         ? el("dl", {}, ...[["建議收件人", d.recipient], ["主題", d.topic], ["處理動作", d.action], ["理由", d.reason]]
             .flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))
-        : el("p", { className: "muted", textContent: "還沒處理。" }),
+        : el("p", { className: "muted", textContent: d.classification_status === "classified"
+          ? "Agent 未提出特定單位建議；請依公文與現行名錄人工判斷。" : "還沒處理。" }),
+      d.recipient && !units.includes(d.recipient) &&
+        el("p", { className: "muted", textContent:
+          "此為既有名錄外建議，未自動轉換或沿用；請改派至現行名錄單位或拒絕建議。" }),
+      d.sent_to && !units.includes(d.sent_to) &&
+        el("p", { className: "muted", textContent:
+          "既有收件值不在現行名錄；資料未變更，請人工確認歷史處理方式。" }),
       isStaff && el("div", { className: "row" },
         d.ingestion_status === "ready" && !d.ai_processing_allowed
           ? el("button", { textContent: "前往 Agent 授權頁",
@@ -961,10 +970,13 @@ function drawDoc() {
                     d.classification_status === "pending" ? "等待背景初分" :
                       d.classification_status === "classified" ? "初分完成，等待人工覆核" : "無可執行的初分工作" }),
         select,
-        el("button", { textContent: "採納建議", disabled: busy || !d.recipient,
+        el("button", { textContent: "採納建議",
+          disabled: busy || !d.recipient || !units.includes(d.recipient),
           onclick: () => reviewDocument(d, "confirm") }),
-        el("button", { textContent: "拒絕建議", disabled: busy, onclick: () => reviewDocument(d, "reject") }),
-        el("button", { className: "main", textContent: "改派", disabled: busy,
+        el("button", { textContent: "拒絕建議", disabled: busy || !d.recipient,
+          onclick: () => reviewDocument(d, "reject") }),
+        el("button", { className: "main", textContent: "改派",
+          disabled: busy || !d.recipient,
           onclick: () => reviewDocument(d, "reassign") })),
       isStaff && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫覆核或完整性檢視理由", disabled: busy }),
       isStaff && d.ingestion_status && d.ingestion_status !== "ready" &&
@@ -1023,14 +1035,14 @@ function stepsLine(steps) {
 function drawAsk() {
   const isTeacher = currentUser?.role === "teacher";
   const isAdmin = currentUser?.role === "admin";
-  const targetPerson = isTeacher ? person : askPerson;
+  const targetPerson = isTeacher ? person : askUnit;
   const form = $("#ask form");
   const existingSelector = form.querySelector("#ask-person");
-  if (isAdmin && people.length) {
+  if (isAdmin && units.length) {
     const selector = el("select", { id: "ask-person", ariaLabel: "選擇收件單位",
-      onchange: (event) => { askPerson = event.target.value; drawAsk(); } },
-      ...people.map((name) => el("option", { value: name, textContent: name })));
-    selector.value = askPerson;
+      onchange: (event) => { askUnit = event.target.value; drawAsk(); } },
+      ...units.map((name) => el("option", { value: name, textContent: name })));
+    selector.value = askUnit;
     if (existingSelector) existingSelector.replaceWith(selector);
     else form.prepend(selector);
   } else if (existingSelector) {
@@ -1056,7 +1068,7 @@ function drawAsk() {
 $("#ask form").onsubmit = (e) => {
   e.preventDefault();
   const input = $("#ask input");
-  const who = currentUser?.role === "teacher" ? person : askPerson;
+  const who = currentUser?.role === "teacher" ? person : askUnit;
   const item = { question: input.value.trim(), answer: null, sources: [], steps: [] };
   if (!item.question || busy) return;
   (answers[who] ??= []).push(item);
