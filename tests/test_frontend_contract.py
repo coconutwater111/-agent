@@ -55,6 +55,23 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("if (initializationError)", source)
         self.assertIn("公文資料載入失敗；請重新載入後再試。", source)
 
+    def test_agent_reassignment_button_targets_one_authorized_document(self):
+        source = (Path(__file__).resolve().parents[1] / "index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('textContent: "重新分配"', source)
+        self.assertIn('api(`/api/docs/${d.id}/reassign`, {})', source)
+        self.assertIn('d.agent_access_decision === "allowed"', source)
+        self.assertIn("正式收件仍須人工覆核；「改派」是人工指定收件單位。", source)
+        self.assertIn('api(`/api/docs/${d.id}/review`', source)
+
+    def test_initial_agent_rejection_can_submit_without_reason(self):
+        source = (Path(__file__).resolve().parents[1] / "index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('if (!reason && decision !== "reject")', source)
+        self.assertIn("首次拒絕 Agent 初分可留空", source)
+
 
 if __name__ == "__main__":
     unittest.main()

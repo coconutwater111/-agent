@@ -921,8 +921,14 @@ def claim_ingested_classification(doc_id: str) -> bool:
     return claim_authorized_classification(doc_id)
 
 
-def claim_authorized_classification(doc_id: str, *, legacy_ready: bool = False) -> bool:
-    """Atomically claim an allowed document so duplicate requests cannot classify it twice."""
+def claim_authorized_classification(
+    doc_id: str,
+    *,
+    legacy_ready: bool = False,
+    allow_classified: bool = False,
+    actor: str = "system",
+) -> bool:
+    """Atomically claim an authorized initial classification or explicit rerun."""
     now = datetime.now(timezone.utc).isoformat()
     conn = _connect()
     try:
@@ -944,25 +950,61 @@ def claim_authorized_classification(doc_id: str, *, legacy_ready: bool = False) 
                 return False
         elif not legacy_ready:
             return False
-        if authorization["classification_status"] not in {"pending", "error", "blocked"}:
+        eligible_statuses = (
+            ("classified",) if allow_classified else ("pending", "error", "blocked")
+        )
+        if authorization["classification_status"] not in eligible_statuses:
             return False
 
+        status_placeholders = ",".join("?" for _ in eligible_statuses)
         updated = conn.execute(
-            """update agent_access_authorizations
-               set classification_status = 'processing', classification_detail = '', updated_at = ?
-               where doc_id = ? and decision = 'allowed'
-                 and classification_status in ('pending', 'error', 'blocked')""",
-            (now, doc_id),
+            f"""update agent_access_authorizations
+                set classification_status = 'processing', classification_detail = '', updated_at = ?
+                where doc_id = ? and decision = 'allowed'
+                  and classification_status in ({status_placeholders})""",
+            (now, doc_id, *eligible_statuses),
         )
         if not updated.rowcount:
             return False
+        previous_assignment = conn.execute(
+            "select sent_to from results where doc_id = ?", (doc_id,)
+        ).fetchone()
         if ingested:
+            if allow_classified:
+                conn.execute(
+                    """update ingested_documents
+                       set classification_status = 'processing', classification_detail = '',
+                           review_status = 'pending'
+                       where doc_id = ?""",
+                    (doc_id,),
+                )
+            else:
+                conn.execute(
+                    """update ingested_documents
+                       set classification_status = 'processing', classification_detail = ''
+                       where doc_id = ?""",
+                    (doc_id,),
+                )
+        if allow_classified:
             conn.execute(
-                """update ingested_documents
-                   set classification_status = 'processing', classification_detail = ''
-                   where doc_id = ?""",
-                (doc_id,),
+                """insert into audit_events (doc_id, event_type, actor, details, created_at)
+                   values (?, 'classification_reassignment_requested', ?, ?, ?)""",
+                (
+                    doc_id,
+                    actor,
+                    json.dumps(
+                        {
+                            "sent_to_preserved": previous_assignment["sent_to"]
+                            if previous_assignment else None,
+                            "review_status": "pending",
+                            "note": "Agent suggestion rerun; formal assignment remains unchanged pending human review.",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
             )
+        if ingested:
             conn.execute(
                 """insert into audit_events (doc_id, event_type, actor, details, created_at)
                    values (?, 'classification_processing', 'system', '', ?)""",
@@ -1111,7 +1153,8 @@ def record_review(doc_id: str, *, decision: str, recipient: str | None, actor: s
     decisions = {"confirm", "reject", "reassign"}
     if decision not in decisions:
         raise ValueError(f"Unknown review decision: {decision}")
-    if not reason.strip():
+    reason = reason.strip()
+    if not reason and decision != "reject":
         raise ValueError("review reason is required")
     if decision == "reject" and recipient is not None:
         raise ValueError("reject decision cannot include a recipient")
@@ -1129,10 +1172,22 @@ def record_review(doc_id: str, *, decision: str, recipient: str | None, actor: s
             if document and document["classification_status"] != "classified":
                 raise ValueError("only successfully classified documents can be reviewed")
             result = conn.execute(
-                "select recipient from results where doc_id = ?", (doc_id,)
+                "select recipient, sent_to from results where doc_id = ?", (doc_id,)
             ).fetchone()
             if not result or not result["recipient"]:
                 raise ValueError("document has no initial assignment suggestion")
+            if not reason:
+                previous_review = conn.execute(
+                    "select 1 from review_events where doc_id = ? limit 1", (doc_id,)
+                ).fetchone()
+                if (
+                    decision != "reject"
+                    or previous_review
+                    or result["sent_to"] is not None
+                ):
+                    raise ValueError(
+                        "review reason is required except when rejecting the initial suggestion"
+                    )
             original_suggestion = result["recipient"]
             if decision == "confirm" and recipient != original_suggestion:
                 raise ValueError("confirm must accept the original suggestion; use reassign to change it")
@@ -1155,13 +1210,13 @@ def record_review(doc_id: str, *, decision: str, recipient: str | None, actor: s
                 """insert into review_events (
                     doc_id, decision, original_suggestion, selected_recipient, actor, reason, created_at
                 ) values (?, ?, ?, ?, ?, ?, ?)""",
-                (doc_id, decision, original_suggestion, sent_to, actor, reason.strip(), now),
+                (doc_id, decision, original_suggestion, sent_to, actor, reason, now),
             )
             conn.execute(
                 """insert into audit_events (doc_id, event_type, actor, details, created_at)
                    values (?, ?, ?, ?, ?)""",
                 (doc_id, f"review_{decision}", actor,
-                 json.dumps({"from": original_suggestion, "to": sent_to, "reason": reason.strip()},
+                 json.dumps({"from": original_suggestion, "to": sent_to, "reason": reason},
                             ensure_ascii=False), now),
             )
     finally:

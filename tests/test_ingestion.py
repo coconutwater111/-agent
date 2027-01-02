@@ -394,6 +394,113 @@ class IngestionTests(unittest.TestCase):
             "classification_processing", "classification_classified",
         ])
 
+    def test_agent_reassignment_is_single_document_authorized_and_preserves_reviewed_assignment(self):
+        self.authorize(
+            "documents:read_all", "documents:ingest", "documents:classify",
+            "documents:review",
+        )
+        results = [
+            {
+                "recipient": "教務處／教學發展中心",
+                "topic": "課程教學",
+                "action": "要辦理",
+                "reason": "依據原文初分。",
+                "evidence": SAMPLE_TEXT[:20],
+                "responsibility_basis": "課業輔導",
+                "uncertainty": "建議人工覆核。",
+                "steps": [],
+            },
+            {
+                "recipient": "教務處／註冊組",
+                "topic": "課程教學",
+                "action": "轉請承辦",
+                "reason": "重新分析後建議註冊組。",
+                "evidence": SAMPLE_TEXT[10:30],
+                "responsibility_basis": "註冊管理",
+                "uncertainty": "建議人工覆核。",
+                "steps": [],
+            },
+        ]
+        calls = []
+        rerun_started = threading.Event()
+        release_rerun = threading.Event()
+
+        def fake_assign(doc_id):
+            calls.append(doc_id)
+            if len(calls) == 2:
+                rerun_started.set()
+                release_rerun.wait(timeout=3)
+            return results[len(calls) - 1]
+
+        try:
+            with patch.object(agent, "assign", side_effect=fake_assign) as mocked:
+                imported = self.client.post(
+                    "/api/ingest",
+                    data={"allow_ai": "true"},
+                    files=[
+                        ("files", ("first.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain")),
+                        ("files", ("second.txt", (SAMPLE_TEXT + "補充").encode("utf-8"), "text/plain")),
+                    ],
+                )
+                first_id, second_id = [
+                    row["id"] for row in imported.json()["documents"]
+                ]
+                self.assertEqual(self.decide_access([first_id]).status_code, 200)
+                self.assertEqual(self.wait_for_classification(first_id)["classification_status"], "classified")
+                self.assertEqual(
+                    self.client.post(
+                        f"/api/docs/{first_id}/review",
+                        json={
+                            "decision": "confirm",
+                            "recipient": "教務處／教學發展中心",
+                            "reason": "確認原建議",
+                        },
+                    ).status_code,
+                    200,
+                )
+
+                unauthorized = self.client.post(
+                    f"/api/docs/{second_id}/reassign", json={}
+                )
+                self.assertEqual(unauthorized.status_code, 409)
+                self.assertEqual(mocked.call_count, 1)
+
+                scheduled = self.client.post(
+                    f"/api/docs/{first_id}/reassign", json={}
+                )
+                self.assertEqual(scheduled.status_code, 200, scheduled.text)
+                self.assertTrue(rerun_started.wait(timeout=2))
+                duplicate = self.client.post(
+                    f"/api/docs/{first_id}/reassign", json={}
+                )
+                self.assertEqual(duplicate.status_code, 409)
+                self.assertEqual(mocked.call_count, 2)
+                release_rerun.set()
+                completed = self.wait_for_classification(first_id)
+        finally:
+            release_rerun.set()
+
+        self.assertEqual(calls, [first_id, first_id])
+        self.assertEqual(completed["classification_status"], "classified")
+        self.assertEqual(data.get_ingested_document(second_id)["classification_status"], "blocked")
+        final = data.get_doc(first_id)
+        self.assertEqual(final["recipient"], "教務處／註冊組")
+        self.assertEqual(final["sent_to"], "教務處／教學發展中心")
+        self.assertEqual(final["review_status"], "pending")
+        connection = data._connect()
+        review_count = connection.execute(
+            "select count(*) from review_events where doc_id = ?", (first_id,)
+        ).fetchone()[0]
+        rerun_event = connection.execute(
+            """select actor, details from audit_events
+               where doc_id = ? and event_type = 'classification_reassignment_requested'""",
+            (first_id,),
+        ).fetchone()
+        connection.close()
+        self.assertEqual(review_count, 1)
+        self.assertEqual(rerun_event["actor"], "test-subject")
+        self.assertIn("sent_to_preserved", rerun_event["details"])
+
     def test_ai_processing_requires_explicit_human_clearance_and_permission(self):
         self.authorize("documents:read_all", "documents:ingest")
         payload = SAMPLE_TEXT.encode("utf-8")
@@ -1472,6 +1579,64 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual([row["reason"] for row in events],
                          ["確認 AI 建議", "依權責改派", "拒絕不適用的建議"])
         self.assertTrue(all(row["created_at"] for row in events))
+
+    def test_initial_agent_suggestion_can_be_rejected_without_reason_but_later_rejection_cannot(self):
+        self.authorize(
+            "documents:read_all", "documents:ingest", "documents:classify",
+            "documents:review",
+        )
+        fake_result = {
+            "recipient": "教務處／教學發展中心",
+            "topic": "課程教學",
+            "action": "要辦理",
+            "reason": "初分理由",
+            "evidence": SAMPLE_TEXT[:20],
+            "responsibility_basis": "課業輔導",
+            "uncertainty": "建議覆核",
+            "steps": [],
+        }
+        with patch.object(agent, "assign", return_value=fake_result):
+            imported = self.client.post(
+                "/api/ingest",
+                data={"allow_ai": "true"},
+                files=[("files", ("reject.txt", SAMPLE_TEXT.encode("utf-8"), "text/plain"))],
+            )
+            doc_id = imported.json()["documents"][0]["id"]
+            self.assertEqual(self.decide_access([doc_id]).status_code, 200)
+            self.assertEqual(self.wait_for_classification(doc_id)["classification_status"], "classified")
+
+        invalid_recipient = self.client.post(
+            f"/api/docs/{doc_id}/review",
+            json={"decision": "reject", "recipient": "教務處／註冊組"},
+        )
+        self.assertEqual(invalid_recipient.status_code, 400)
+        data.save(doc_id, sent_to="教務處／教學發展中心")
+        previous_assignment_rejection = self.client.post(
+            f"/api/docs/{doc_id}/review", json={"decision": "reject"}
+        )
+        self.assertEqual(previous_assignment_rejection.status_code, 400)
+        data.save(doc_id, sent_to=None)
+        rejected = self.client.post(
+            f"/api/docs/{doc_id}/review", json={"decision": "reject"}
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.text)
+        self.assertEqual(rejected.json()["review_status"], "rejected")
+
+        repeated_empty_rejection = self.client.post(
+            f"/api/docs/{doc_id}/review", json={"decision": "reject"}
+        )
+        confirm_without_reason = self.client.post(
+            f"/api/docs/{doc_id}/review",
+            json={"decision": "confirm", "recipient": "教務處／教學發展中心"},
+        )
+        self.assertEqual(repeated_empty_rejection.status_code, 400)
+        self.assertEqual(confirm_without_reason.status_code, 400)
+        connection = data._connect()
+        events = connection.execute(
+            "select decision, reason from review_events where doc_id = ?", (doc_id,)
+        ).fetchall()
+        connection.close()
+        self.assertEqual([(row["decision"], row["reason"]) for row in events], [("reject", "")])
 
     def test_local_roles_gate_review_routes_and_keep_suggestions_unconfirmed(self):
         record, _ = ingestion.ingest("unassigned.txt", SAMPLE_TEXT.encode("utf-8"))

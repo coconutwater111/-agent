@@ -753,9 +753,14 @@ const retryClassification = (d) => run(async () => {
   say("已重新排入背景初分；可在狀態更新後檢視建議。");
 });
 
+const rerunAssignment = (d) => run(async () => {
+  update(await api(`/api/docs/${d.id}/reassign`, {}));
+  say("已排入 Agent 重新分配；正式收件單位不會自動變更，新建議仍須人工覆核。");
+});
+
 function reviewDocument(d, decision) {
   const reason = $("#review-reason").value.trim();
-  if (!reason) return say("請填寫覆核理由", true);
+  if (!reason && decision !== "reject") return say("請填寫覆核理由", true);
   const recipient = decision === "confirm" ? d.recipient :
     decision === "reassign" ? $("#review-recipient").value : null;
   return run(async () => {
@@ -1007,6 +1012,9 @@ function drawDoc() {
     legacyResult.recipient && `舊建議 ${legacyResult.recipient}`,
     legacyResult.sent_to && `舊分派 ${legacyResult.sent_to}`,
   ].filter(Boolean).join("；");
+  const canRerunAssignment = d.classification_status === "classified" &&
+    d.agent_access_decision === "allowed" &&
+    (!d.ingestion_status || (d.ingestion_status === "ready" && d.ai_processing_allowed));
   let box = null;
   if (d.recipient || isStaff) {
     const select = el("select", { id: "review-recipient", ariaLabel: "覆核後收件單位" },
@@ -1047,6 +1055,12 @@ function drawDoc() {
                   textContent: d.classification_status === "processing" ? "已排入背景初分" :
                     d.classification_status === "pending" ? "等待背景初分" :
                       d.classification_status === "classified" ? "初分完成，等待人工覆核" : "無可執行的初分工作" }),
+        canRerunAssignment && el("button", {
+          textContent: "重新分配",
+          title: "重新執行 Agent 初分；不會直接變更正式收件單位",
+          disabled: busy,
+          onclick: () => rerunAssignment(d),
+        }),
         select,
         el("button", { textContent: "採納建議",
           disabled: busy || !d.recipient || !units.includes(d.recipient),
@@ -1056,7 +1070,9 @@ function drawDoc() {
         el("button", { className: "main", textContent: "改派",
           disabled: busy || !d.recipient,
           onclick: () => reviewDocument(d, "reassign") })),
-      isStaff && el("textarea", { id: "review-reason", placeholder: "授權覆核人員請填寫覆核或完整性檢視理由", disabled: busy }),
+      isStaff && el("textarea", { id: "review-reason",
+        placeholder: "確認／手動改派請填覆核理由；首次拒絕 Agent 初分可留空",
+        disabled: busy }),
       isStaff && d.ingestion_status && d.ingestion_status !== "ready" &&
         el("div", { className: "row" },
           el("button", { textContent: "記錄已人工檢視", disabled: busy,
@@ -1064,7 +1080,7 @@ function drawDoc() {
           el("button", { textContent: "記錄需補件", disabled: busy,
             onclick: () => reviewIntegrity(d, "resubmission_requested") })),
       isStaff && el("p", { className: "muted",
-        textContent: "Agent 初分只是建議；確認與改派會依登入帳號的角色權限檢查。" }),
+        textContent: "Agent 初分只是建議；「重新分配」只重跑此文件的 Agent 建議，正式收件仍須人工覆核；「改派」是人工指定收件單位。" }),
       stepsLine(d.steps));
   }
   $("#doc").replaceChildren(
