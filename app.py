@@ -258,7 +258,10 @@ def _agent_authorization_queue(principal: auth.Principal) -> list[dict]:
 
 @app.get("/")
 def page():
-    return FileResponse(data.HERE / "index.html")
+    return FileResponse(
+        data.HERE / "index.html",
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
 
 
 @app.get("/api/auth/status")

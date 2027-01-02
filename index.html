@@ -129,6 +129,7 @@ let busy = false, query = "", queueFilter = "all", modelUrl = "", statusTimer = 
 let viewMode = "units", authorizationQueue = [];
 let authorizationReason = "";
 let currentUser = null, askUnit = null;
+let initializationVersion = 0, initializing = false, initializationError = "";
 const answers = {};  // 每個人的問答，重新整理就清空
 
 // 一律用文字節點放內容，公文裡就算有 HTML 也不會被執行
@@ -139,6 +140,7 @@ function el(tag, props = {}, ...children) {
 }
 
 async function api(path, body) {
+  const requestVersion = initializationVersion;
   const headers = {};
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -151,7 +153,7 @@ async function api(path, body) {
     method: "POST", headers, body: JSON.stringify(body),
   }).catch(() => { throw new Error("連不到後端，請確認 app.py 有啟動"); });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && currentUser) {
+  if (res.status === 401 && currentUser && requestVersion === initializationVersion) {
     clearAccountView();
     drawAuthControls();
     draw();
@@ -174,6 +176,9 @@ function validateDataPayload(payload) {
 }
 
 function clearAccountView() {
+  initializationVersion++;
+  initializing = false;
+  initializationError = "";
   currentUser = null;
   docs = [];
   units = [];
@@ -181,14 +186,21 @@ function clearAccountView() {
   authorizationQueue = [];
   authorizationReason = "";
   person = CLERK;
+  askUnit = null;
   selectedUnit = null;
   viewMode = "units";
   docId = null;
+  modelUrl = "";
   for (const key of Object.keys(answers)) delete answers[key];
 }
 
 function drawAuthControls() {
   const controls = $("#auth-controls");
+  if (initializing) {
+    return controls.replaceChildren(
+      el("span", { className: "muted", textContent: "正在載入帳號…" }),
+    );
+  }
   if (currentUser) {
     const roleLabel = { admin: "管理員", clerk: "文書人員", teacher: "收件人" }[currentUser.role] ?? currentUser.role;
     return controls.replaceChildren(
@@ -221,36 +233,71 @@ function drawAuthControls() {
 }
 
 async function initializeApp() {
+  const generation = ++initializationVersion;
+  initializing = true;
+  initializationError = "";
+  currentUser = null;
+  docs = [];
+  units = [];
+  groups = [];
+  authorizationQueue = [];
+  authorizationReason = "";
+  person = CLERK;
+  askUnit = null;
+  selectedUnit = null;
+  viewMode = "units";
+  docId = null;
+  modelUrl = "";
+  for (const key of Object.keys(answers)) delete answers[key];
+  drawAuthControls();
+  draw();
+  say("");
+  let authenticatedUser = null;
   try {
     const status = await api("/api/auth/status");
-    currentUser = status.authenticated ? status : null;
+    if (generation !== initializationVersion) return;
+    authenticatedUser = status.authenticated ? status : null;
+    currentUser = authenticatedUser;
     drawAuthControls();
-    if (currentUser) {
-      ({ docs, units, groups } = validateDataPayload(await api("/api/data")));
-      person = currentUser.role === "teacher" ? currentUser.person : CLERK;
-      selectedUnit = null;
-      modelUrl = currentUser.role === "teacher" ? "" : (await api("/api/model-info")).model_url;
-      authorizationQueue = currentUser.role === "teacher"
+    if (authenticatedUser) {
+      const payload = validateDataPayload(await api("/api/data"));
+      if (generation !== initializationVersion) return;
+      const nextPerson = authenticatedUser.role === "teacher" ? authenticatedUser.person : CLERK;
+      const nextModelUrl = authenticatedUser.role === "teacher"
+        ? ""
+        : (await api("/api/model-info")).model_url;
+      if (generation !== initializationVersion) return;
+      const nextAuthorizationQueue = authenticatedUser.role === "teacher"
         ? []
         : (await api("/api/agent-authorizations")).items;
+      if (generation !== initializationVersion) return;
+      docs = payload.docs;
+      units = payload.units;
+      groups = payload.groups;
+      person = nextPerson;
+      modelUrl = nextModelUrl;
+      authorizationQueue = nextAuthorizationQueue;
       if (!units.includes(askUnit)) askUnit = units[0] ?? null;
-      say("");
     } else {
-      docs = [];
-      units = [];
-      groups = [];
-      authorizationQueue = [];
-      selectedUnit = null;
-      viewMode = "units";
       modelUrl = "";
-      person = CLERK;
-      docId = null;
-      say("");
     }
-    draw();
-    startStatusPolling();
   } catch (error) {
-    say(error.message, true);
+    if (generation !== initializationVersion) return;
+    currentUser = authenticatedUser;
+    docs = [];
+    units = [];
+    groups = [];
+    authorizationQueue = [];
+    modelUrl = "";
+    initializationError = error.message;
+  } finally {
+    if (generation === initializationVersion) {
+      initializing = false;
+      drawAuthControls();
+      draw();
+      say(initializationError, Boolean(initializationError));
+      startStatusPolling();
+    }
   }
 }
 
@@ -287,19 +334,22 @@ function selectUnit(unit) {
 function startStatusPolling() {
   if (statusTimer) return;
   statusTimer = window.setInterval(async () => {
-    if (!currentUser || busy || statusRequest || document.hidden) return;
+    if (!currentUser || initializing || initializationError || busy || statusRequest || document.hidden) return;
+    const generation = initializationVersion;
     statusRequest = true;
     try {
       const latest = await api("/api/classification-status");
+      if (generation !== initializationVersion || !currentUser) return;
       const byId = new Map(latest.docs.map((d) => [d.id, d]));
       docs = docs.map((d) => ({ ...d, ...(byId.get(d.id) ?? {}) }));
       groups = latest.groups;
       if (currentUser.role !== "teacher") {
         authorizationQueue = (await api("/api/agent-authorizations")).items;
       }
+      if (generation !== initializationVersion || !currentUser) return;
       draw();
     } catch (error) {
-      if (currentUser) say(error.message, true);
+      if (generation === initializationVersion && currentUser) say(error.message, true);
     } finally {
       statusRequest = false;
     }
@@ -811,6 +861,23 @@ function drawAuthorizationQueue() {
 }
 
 function draw() {
+  if (initializing) {
+    $("#nav").replaceChildren();
+    $("#list").replaceChildren(el("p", { className: "muted", textContent: "正在載入帳號與公文資料…" }));
+    $("#doc").replaceChildren();
+    $("#ask").hidden = true;
+    return;
+  }
+  if (initializationError) {
+    $("#nav").replaceChildren();
+    $("#list").replaceChildren(
+      el("p", { className: "error", textContent: "公文資料載入失敗；請重新載入後再試。" }),
+      el("button", { textContent: "重新載入", onclick: () => initializeApp() }),
+    );
+    $("#doc").replaceChildren();
+    $("#ask").hidden = true;
+    return;
+  }
   const isStaff = currentUser && currentUser.role !== "teacher";
   $("nav").replaceChildren(!currentUser
     ? el("p", { className: "muted", textContent: "登入後依帳號權限檢視公文。" })

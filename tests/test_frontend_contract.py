@@ -34,6 +34,27 @@ class FrontendContractTests(unittest.TestCase):
         self.assertIn("重設前歷史（不是目前結果）", source)
         self.assertIn("檢視原文與重設前歷史", source)
 
+    def test_auth_initialization_ignores_stale_responses_and_renders_load_failures(self):
+        source = (Path(__file__).resolve().parents[1] / "index.html").read_text(
+            encoding="utf-8"
+        )
+        initialize_start = source.index("async function initializeApp() {")
+        initialize_end = source.index("\nasync function logoutAccount()", initialize_start)
+        initialize = source[initialize_start:initialize_end]
+        self.assertIn("const generation = ++initializationVersion;", initialize)
+        self.assertGreaterEqual(
+            initialize.count("if (generation !== initializationVersion) return;"),
+            3,
+        )
+        self.assertLess(
+            initialize.index('validateDataPayload(await api("/api/data"))'),
+            initialize.index("docs = payload.docs;"),
+        )
+        self.assertIn("finally {", initialize)
+        self.assertIn("initializationError = error.message;", initialize)
+        self.assertIn("if (initializationError)", source)
+        self.assertIn("公文資料載入失敗；請重新載入後再試。", source)
+
 
 if __name__ == "__main__":
     unittest.main()

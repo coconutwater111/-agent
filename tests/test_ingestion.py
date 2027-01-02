@@ -138,6 +138,11 @@ class IngestionTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f"classification did not finish for {doc_id}")
 
+    def test_page_revalidates_embedded_frontend_code(self):
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("cache-control"), "no-cache, must-revalidate")
+
     def test_additive_migration_preserves_existing_suggestion(self):
         data.DB.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(data.DB)
