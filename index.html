@@ -126,7 +126,7 @@ const CLERK = "文書組長";
 const $ = (s) => document.querySelector(s);
 let docs = [], units = [], groups = [], person = CLERK, docId = null, selectedUnit = null;
 let busy = false, query = "", queueFilter = "all", modelUrl = "", statusTimer = null, statusRequest = false;
-let viewMode = "units", authorizationQueue = [], selectedAuthorizationIds = new Set();
+let viewMode = "units", authorizationQueue = [];
 let authorizationReason = "";
 let currentUser = null, askUnit = null;
 const answers = {};  // 每個人的問答，重新整理就清空
@@ -179,7 +179,6 @@ function clearAccountView() {
   units = [];
   groups = [];
   authorizationQueue = [];
-  selectedAuthorizationIds.clear();
   authorizationReason = "";
   person = CLERK;
   selectedUnit = null;
@@ -241,7 +240,6 @@ async function initializeApp() {
       units = [];
       groups = [];
       authorizationQueue = [];
-      selectedAuthorizationIds.clear();
       selectedUnit = null;
       viewMode = "units";
       modelUrl = "";
@@ -725,96 +723,86 @@ function reviewIntegrity(d, decision) {
   });
 }
 
-function submitAgentAuthorization(docIds, decision) {
+function submitAgentAuthorization(docId, decision) {
   const reason = ($("#agent-access-reason")?.value ?? authorizationReason).trim();
-  if (!docIds.length || busy) return;
+  if (!docId || busy) return;
   return run(async () => {
-    const result = await api("/api/agent-authorizations", { doc_ids: docIds, decision, reason });
+    const result = await api("/api/agent-authorizations", { doc_ids: [docId], decision, reason });
     authorizationReason = "";
     authorizationQueue = result.items;
-    ({ docs, groups } = await api("/api/data"));
-    selectedAuthorizationIds = new Set(
-      [...selectedAuthorizationIds].filter((id) => authorizationQueue.some((item) => item.id === id)),
-    );
-    const blocked = result.decisions.filter((item) => item.classification_status === "blocked").length;
+    const payload = validateDataPayload(await api("/api/data"));
+    ({ docs, groups } = payload);
+    const blocked = result.decisions[0].classification_status === "blocked";
     say(decision === "deny"
-      ? `已拒絕 ${result.decisions.length} 份公文送交 Agent；原檔保留並列入人工處理。`
-      : `已記錄 ${result.decisions.length} 份公文的讀取授權；${blocked} 份未通過完整性檢查，留在人工處理。`);
+      ? "已拒絕此份公文送交 Agent；原檔保留並列入人工處理。"
+      : `已記錄此份公文的讀取授權；${blocked ? "未通過完整性檢查，留在人工處理。" : "符合條件後排入初分。"}`);
   });
 }
 
+function legacyClassificationPanel(document) {
+  const legacy = document.legacy_classification;
+  if (!legacy) return null;
+  const result = legacy.results ?? {};
+  const ingested = legacy.ingested ?? {};
+  const access = legacy.agent_access ?? {};
+  const rows = [
+    ["舊建議單位", result.recipient],
+    ["舊會辦參考", Array.isArray(result.co_units) ? result.co_units.join("、") : result.co_units],
+    ["舊實際分派", result.sent_to],
+    ["舊主題", result.topic],
+    ["舊處理動作", result.action],
+    ["舊建議理由", result.reason],
+    ["重設前覆核", ingested.review_status],
+    ["重設前授權", access.decision],
+  ].filter(([, value]) => value !== null && value !== undefined && value !== "");
+  if (!rows.length) return null;
+  return el("section", { className: "box" },
+    el("h3", { textContent: "重設前分類與覆核（僅歷史，不是目前結果）" }),
+    el("dl", {}, ...rows.flatMap(([label, value]) => [
+      el("dt", { textContent: label }),
+      el("dd", { textContent: String(value) }),
+    ])));
+}
+
 function drawAuthorizationQueue() {
-  const pendingIds = new Set(authorizationQueue.map((item) => item.id));
-  selectedAuthorizationIds = new Set(
-    [...selectedAuthorizationIds].filter((id) => pendingIds.has(id)),
-  );
-  const selectedIds = [...selectedAuthorizationIds];
-  const selector = (item) => {
-    const checkbox = el("input", {
-      type: "checkbox",
-      checked: selectedAuthorizationIds.has(item.id),
-      ariaLabel: `選取 ${item.id} ${item.subject}`,
-      onchange: (event) => {
-        if (event.target.checked) selectedAuthorizationIds.add(item.id);
-        else selectedAuthorizationIds.delete(item.id);
-        drawAuthorizationQueue();
-      },
-    });
+  const card = (item) => {
     return el("article", { className: "box authorization-card" },
-      el("label", { className: "row" }, checkbox, "選取此公文"),
       el("h3", { textContent: `${item.id}｜${item.subject}` }),
       el("p", { className: "muted", textContent: `來源：${item.source}；狀態：${item.status}` }),
       item.classification_detail &&
         el("p", { className: "muted", textContent: item.classification_detail }),
       item.has_existing_result &&
         el("p", { className: "muted", textContent: "此筆已有既存建議或分派；允許後不會重複送出初分。" }),
+      el("button", {
+        type: "button",
+        textContent: "檢視原文與重設前歷史",
+        onclick: () => { selectedUnit = null; viewMode = "units"; docId = item.id; draw(); },
+      }),
       el("div", { className: "row" },
         el("button", {
           textContent: "允許 Agent 讀取",
           disabled: busy,
-          onclick: () => submitAgentAuthorization([item.id], "allow"),
+          onclick: () => submitAgentAuthorization(item.id, "allow"),
         }),
         el("button", {
           textContent: "拒絕／機密，不給 Agent",
           disabled: busy,
-          onclick: () => submitAgentAuthorization([item.id], "deny"),
+          onclick: () => submitAgentAuthorization(item.id, "deny"),
         })));
   };
   $("#list").replaceChildren(
     el("div", { className: "authorization-actions" },
       el("strong", { textContent: `待授權公文 ${authorizationQueue.length}` }),
-      el("label", { className: "row" },
-        el("input", { type: "checkbox", ariaLabel: "全選待授權公文",
-          checked: authorizationQueue.length > 0 && selectedIds.length === authorizationQueue.length,
-          disabled: !authorizationQueue.length || busy,
-          onchange: (event) => {
-            selectedAuthorizationIds = event.target.checked
-              ? new Set(authorizationQueue.map((item) => item.id))
-              : new Set();
-            drawAuthorizationQueue();
-          } }),
-        "全選"),
       el("label", { className: "authorization-reason" },
         "授權／拒絕理由（選填）",
         el("input", { id: "agent-access-reason", type: "text", maxLength: 2000,
           value: authorizationReason,
           placeholder: "理由會寫入稽核紀錄",
           oninput: (event) => { authorizationReason = event.target.value; } })),
-      el("div", { className: "row" },
-        el("button", {
-          textContent: `允許所選 ${selectedIds.length} 份`,
-          disabled: !selectedIds.length || busy,
-          onclick: () => submitAgentAuthorization(selectedIds, "allow"),
-        }),
-        el("button", {
-          textContent: `拒絕／機密所選 ${selectedIds.length} 份`,
-          disabled: !selectedIds.length || busy,
-          onclick: () => submitAgentAuthorization(selectedIds, "deny"),
-        })),
       el("p", { className: "muted processing-warning",
         textContent: `允許即表示已確認該文件非密件／非限制資料。只有內容與完整性檢查通過後，才會將全文送至 ${modelUrl || "設定的 MODEL_URL"}；拒絕只封鎖 Agent 讀取，不刪除原檔。` })),
     ...(authorizationQueue.length
-      ? authorizationQueue.map(selector)
+      ? authorizationQueue.map(card)
       : [el("p", { className: "muted", textContent: "目前沒有待授權公文。新增上傳與既有未決公文都會顯示在此頁。" })]));
   $("#doc").replaceChildren(
     el("h2", { textContent: "Agent 讀取授權" }),
@@ -947,6 +935,11 @@ function drawDoc() {
     return $("#doc").replaceChildren(el("p", { className: "muted",
       textContent: currentUser ? "選一份公文來看。" : "登入後可查看公文。" }));
   }
+  const legacyResult = d.legacy_classification?.results ?? {};
+  const legacySummary = [
+    legacyResult.recipient && `舊建議 ${legacyResult.recipient}`,
+    legacyResult.sent_to && `舊分派 ${legacyResult.sent_to}`,
+  ].filter(Boolean).join("；");
   let box = null;
   if (d.recipient || isStaff) {
     const select = el("select", { id: "review-recipient", ariaLabel: "覆核後收件單位" },
@@ -955,7 +948,17 @@ function drawDoc() {
     box = el("div", { className: "box" },
       el("h3", { textContent: "Agent 的建議" }),
       d.recipient
-        ? el("dl", {}, ...[["建議收件人", d.recipient], ["主題", d.topic], ["處理動作", d.action], ["理由", d.reason]]
+        ? el("dl", {}, ...[
+            ["建議處室", d.department],
+            ["建議組別", d.division],
+            ["名錄收件單位", d.recipient],
+            ["會辦參考", Array.isArray(d.co_units) ? d.co_units.join("、") : ""],
+            ["主題", d.topic],
+            ["處理動作", d.action],
+            ["理由", d.reason],
+            ["Agent 信心", d.confidence == null ? "" : `${Math.round(d.confidence * 100)}%`],
+            ["需人工覆核", d.review_required === false ? "否" : "是"],
+          ].filter(([, value]) => value !== null && value !== undefined && value !== "")
             .flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]))
         : el("p", { className: "muted", textContent: d.classification_status === "classified"
           ? "Agent 未提出特定單位建議；請依公文與現行名錄人工判斷。" : "還沒處理。" }),
@@ -1004,6 +1007,9 @@ function drawDoc() {
     d.ingestion_status && el("p", { className: "muted" },
       `收文狀態：${d.ingestion_status}；初分狀態：${d.classification_status}；初分覆核：${d.review_status}；完整性人工檢視：${d.integrity_review_status}；${d.status_detail || d.classification_detail || ""}`),
     ...(box ? [box] : []),
+    legacySummary && el("p", { className: "muted",
+      textContent: `重設前歷史（不是目前結果）：${legacySummary}` }),
+    legacyClassificationPanel(d),
     d.evidence && el("p", {}, el("strong", { textContent: "原文依據：" }), d.evidence),
     d.responsibility_basis && el("p", {}, el("strong", { textContent: "職掌依據：" }), d.responsibility_basis),
     d.uncertainty && el("p", {}, el("strong", { textContent: "不確定性／例外：" }), d.uncertainty),

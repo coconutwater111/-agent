@@ -280,8 +280,9 @@ class IngestionTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertTrue(all(not row.get("classification_status") == "processing"
                                 for row in response.json()["documents"][:2]))
-            decision = self.decide_access(ids)
-            self.assertEqual(decision.status_code, 200, decision.text)
+            decisions = [self.decide_access([doc_id]) for doc_id in ids]
+            self.assertTrue(all(decision.status_code == 200 for decision in decisions),
+                            [decision.text for decision in decisions])
             completed = [self.wait_for_classification(doc_id) for doc_id in ids]
         self.assertEqual(response.status_code, 200, response.text)
         outcomes = response.json()["documents"]
@@ -681,7 +682,7 @@ class IngestionTests(unittest.TestCase):
         self.assertNotIn("UNIQUE_RESTRICTED_MARKER", read.text + queue.text + decision.text)
         self.assertEqual(data.get_agent_access_records([doc_id])[doc_id]["decision"], "pending")
 
-    def test_agent_access_decisions_are_atomic_and_denial_keeps_original_out_of_agent(self):
+    def test_agent_access_decisions_are_single_document_and_denial_keeps_original_out_of_agent(self):
         self.authorize("documents:read_all", "documents:ingest", "documents:classify")
         first = self.client.post(
             "/api/ingest",
@@ -696,7 +697,7 @@ class IngestionTests(unittest.TestCase):
             deny = self.decide_access([second["id"]], "deny", "機密，拒絕 Agent 讀取")
             self.assertEqual(deny.status_code, 200, deny.text)
             batch = self.decide_access([first["id"], second["id"]], "allow")
-            self.assertEqual(batch.status_code, 409, batch.text)
+            self.assertEqual(batch.status_code, 400, batch.text)
             mocked.assert_not_called()
 
         records = data.get_agent_access_records([first["id"], second["id"]])
@@ -1572,6 +1573,7 @@ class IngestionTests(unittest.TestCase):
                 "recipient": "教務處／課務組", "topic": "課程教學", "action": "要辦理",
                 "reason": "reason", "evidence": SAMPLE_TEXT[:20],
                 "responsibility_basis": "課程規劃", "uncertainty": "覆核",
+                "co_units": [], "confidence": 0.6,
             }, "a1"),
             call("read_document", {"doc_id": record["doc_id"]}, "a2"),
             call("search_responsibilities", {"query": "課程規劃"}, "a3"),
@@ -1579,11 +1581,13 @@ class IngestionTests(unittest.TestCase):
                 "recipient": "教務處／註冊組", "topic": "課程教學", "action": "要辦理",
                 "reason": "reason", "evidence": "未出現在原文的引句",
                 "responsibility_basis": "大學部招生試務", "uncertainty": "覆核",
+                "co_units": [], "confidence": 0.6,
             }, "a4"),
             call("finish_assignment", {
                 "recipient": "教務處／課務組", "topic": "課程教學", "action": "要辦理",
                 "reason": "依據原文事項及職掌", "evidence": SAMPLE_TEXT[:20],
                 "responsibility_basis": "課程規劃", "uncertainty": "仍需人工覆核",
+                "co_units": [], "confidence": 0.8,
             }, "a5"),
         ])
         with patch.object(agent, "_prepare_slot_for_model_run"):
@@ -1592,6 +1596,10 @@ class IngestionTests(unittest.TestCase):
 
         self.assertEqual(result["evidence"], SAMPLE_TEXT[:20])
         self.assertEqual(result["recipient"], "教務處／課務組")
+        self.assertEqual(result["department"], "教務處")
+        self.assertEqual(result["division"], "課務組")
+        self.assertEqual(result["co_units"], [])
+        self.assertEqual(result["review_required"], True)
         self.assertEqual(result["responsibility_basis"], "課程規劃")
         self.assertIn("來源名錄不是核定分文權責表", result["uncertainty"])
         self.assertEqual([step["ok"] for step in result["steps"]],
@@ -1606,6 +1614,15 @@ class IngestionTests(unittest.TestCase):
         self.assertTrue(all(unit.name in unit_directory.UNIT_BY_NAME for unit in matches))
         self.assertFalse(any(not unit.routable for unit in matches))
         self.assertEqual(unit_directory.search_units("ZXQJKP839"), [])
+        self.assertEqual(
+            unit_directory.unit_hierarchy("教務處／課務組"),
+            ("教務處", "課務組"),
+        )
+        self.assertEqual(unit_directory.unit_hierarchy("稽核室"), ("稽核室", None))
+        self.assertEqual(
+            unit_directory.unit_hierarchy("原住民族學生資源中心"),
+            ("學生事務處", "原住民族學生資源中心"),
+        )
 
     def test_source_uncertainty_is_preserved_in_runtime_assignment_result(self):
         record, _ = ingestion.ingest("notice.txt", SAMPLE_TEXT.encode("utf-8"))
@@ -1630,6 +1647,8 @@ class IngestionTests(unittest.TestCase):
                 "evidence": SAMPLE_TEXT[:20],
                 "responsibility_basis": "授權軟體",
                 "uncertainty": "職掌有重疊，需人工確認",
+                "co_units": [],
+                "confidence": 0.7,
             }, "a3"),
         ])
         with patch.object(agent, "_prepare_slot_for_model_run"):
@@ -1660,6 +1679,8 @@ class IngestionTests(unittest.TestCase):
                 "evidence": SAMPLE_TEXT[:20],
                 "responsibility_basis": "",
                 "uncertainty": "名錄候選不足，需人工確認。",
+                "co_units": [],
+                "confidence": 0.4,
             }, "a3"),
         ])
         with patch.object(agent, "_prepare_slot_for_model_run"):

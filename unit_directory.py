@@ -138,6 +138,17 @@ UNIT_RESPONSIBILITIES = {
     unit.name: unit.responsibilities for unit in UNIT_DIRECTORY if unit.routable
 }
 
+
+def unit_hierarchy(name: str) -> tuple[str | None, str | None]:
+    unit = UNIT_BY_NAME.get(name)
+    if not unit or not unit.routable:
+        return None, None
+    if unit.name == unit.department:
+        return unit.department, None
+    prefix = f"{unit.department}／"
+    division = unit.name[len(prefix):] if unit.name.startswith(prefix) else unit.name
+    return unit.department, division
+
 _CJK_OR_WORD = re.compile(r"[\u3400-\u9fffA-Za-z0-9]+")
 
 

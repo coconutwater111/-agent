@@ -7,7 +7,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from unit_directory import UNIT_RESPONSIBILITIES
+from unit_directory import UNIT_BY_NAME, UNIT_RESPONSIBILITIES, unit_hierarchy
 
 HERE = Path(__file__).parent
 DB = HERE / "demo.db"
@@ -28,6 +28,11 @@ def read_csv(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
+def ensure_schema():
+    """Apply the additive database migrations for the currently configured DB."""
+    _ensure_schema()
+
+
 def _ensure_schema():
     database = str(Path(DB).resolve())
     with _SCHEMA_LOCK:
@@ -39,11 +44,24 @@ def _ensure_schema():
             conn.row_factory = sqlite3.Row
             conn.execute("""create table if not exists results (
                 doc_id text primary key, recipient text, topic text, action text, reason text,
-                steps text, sent_to text)""")
+                steps text, sent_to text, evidence text, responsibility_basis text,
+                uncertainty text, department text, division text,
+                co_units text not null default '[]', confidence real,
+                review_required integer not null default 1)""")
             result_columns = {row["name"] for row in conn.execute("pragma table_info(results)")}
-            for column in ("evidence", "responsibility_basis", "uncertainty"):
+            result_migrations = {
+                "evidence": "text",
+                "responsibility_basis": "text",
+                "uncertainty": "text",
+                "department": "text",
+                "division": "text",
+                "co_units": "text not null default '[]'",
+                "confidence": "real",
+                "review_required": "integer not null default 1",
+            }
+            for column, definition in result_migrations.items():
                 if column not in result_columns:
-                    conn.execute(f"alter table results add column {column} text")
+                    conn.execute(f"alter table results add column {column} {definition}")
             conn.execute("""create table if not exists ingested_documents (
                 doc_id text primary key,
                 sha256 text not null unique,
@@ -125,6 +143,11 @@ def _ensure_schema():
                 run_id integer primary key,
                 doc_id text not null,
                 recipient text not null,
+                department text,
+                division text,
+                co_units text not null default '[]',
+                confidence real,
+                review_required integer not null default 1,
                 topic text not null,
                 action text not null,
                 reason text not null,
@@ -134,8 +157,35 @@ def _ensure_schema():
                 steps text not null,
                 created_at text not null
             )""")
+            run_columns = {
+                row["name"] for row in conn.execute("pragma table_info(classification_runs)")
+            }
+            run_migrations = {
+                "department": "text",
+                "division": "text",
+                "co_units": "text not null default '[]'",
+                "confidence": "real",
+                "review_required": "integer not null default 1",
+            }
+            for column, definition in run_migrations.items():
+                if column not in run_columns:
+                    conn.execute(
+                        f"alter table classification_runs add column {column} {definition}"
+                    )
             conn.execute(
                 "create index if not exists classification_runs_doc_id on classification_runs(doc_id, run_id)"
+            )
+            conn.execute("""create table if not exists legacy_classification_snapshots (
+                snapshot_id integer primary key,
+                doc_id text not null,
+                snapshot_sha256 text not null,
+                payload text not null,
+                captured_at text not null,
+                unique(doc_id, snapshot_sha256)
+            )""")
+            conn.execute(
+                """create index if not exists legacy_classification_doc_id
+                   on legacy_classification_snapshots(doc_id, snapshot_id)"""
             )
             conn.execute("""create table if not exists agent_access_authorizations (
                 doc_id text primary key,
@@ -513,6 +563,34 @@ def clear_login_failures(rate_keys: tuple[str, ...]) -> None:
 
 def save(doc_id: str, **values):
     """存 agent 的建議，或存已經傳給誰。"""
+    values = dict(values)
+    recipient = values.get("recipient")
+    if "department" not in values or "division" not in values:
+        department, division = unit_hierarchy(recipient) if isinstance(recipient, str) else (None, None)
+        values.setdefault("department", department)
+        values.setdefault("division", division)
+    values.setdefault("co_units", [])
+    values.setdefault("confidence", None)
+    values.setdefault("review_required", True)
+    co_units = values["co_units"]
+    if not isinstance(co_units, list) or any(
+        not isinstance(unit, str) or unit not in UNIT_BY_NAME or not UNIT_BY_NAME[unit].routable
+        for unit in co_units
+    ):
+        raise ValueError("co_units must be a list of routable directory units")
+    if len(co_units) != len(set(co_units)):
+        raise ValueError("co_units must not contain duplicate units")
+    if type(values["review_required"]) is not bool or not values["review_required"]:
+        raise ValueError("review_required must remain true until a human review")
+    confidence = values["confidence"]
+    if confidence is not None and (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not 0 <= confidence <= 1
+    ):
+        raise ValueError("confidence must be between 0 and 1 or None")
+    values["co_units"] = json.dumps(co_units, ensure_ascii=False)
+    values["review_required"] = int(values["review_required"])
     conn = _connect()
     try:
         with conn:  # 離開時自動 commit
@@ -526,13 +604,16 @@ def save(doc_id: str, **values):
             } <= values.keys():
                 conn.execute(
                     """insert into classification_runs (
-                        doc_id, recipient, topic, action, reason, evidence,
+                        doc_id, recipient, department, division, co_units, confidence,
+                        review_required, topic, action, reason, evidence,
                         responsibility_basis, uncertainty, steps, created_at
-                    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        doc_id, values["recipient"], values["topic"], values["action"],
-                        values["reason"], values["evidence"], values["responsibility_basis"],
-                        values["uncertainty"], values["steps"], datetime.now(timezone.utc).isoformat(),
+                        doc_id, values["recipient"], values["department"], values["division"],
+                        values["co_units"], confidence, values["review_required"],
+                        values["topic"], values["action"], values["reason"], values["evidence"],
+                        values["responsibility_basis"], values["uncertainty"], values["steps"],
+                        datetime.now(timezone.utc).isoformat(),
                     ),
                 )
     finally:
@@ -651,8 +732,8 @@ def decide_agent_access(
 ) -> list[dict]:
     if decision not in {"allow", "deny"}:
         raise ValueError("decision must be allow or deny")
-    if not doc_ids or len(doc_ids) != len(set(doc_ids)):
-        raise ValueError("doc_ids must be a non-empty list of unique document IDs")
+    if len(doc_ids) != 1 or len(doc_ids) != len(set(doc_ids)):
+        raise ValueError("each authorization decision must contain exactly one unique document ID")
     legacy_readiness = legacy_readiness or {}
     reason = reason.strip()
     now = datetime.now(timezone.utc).isoformat()
@@ -1150,18 +1231,73 @@ def original_path(doc_id: str) -> Path | None:
     return path
 
 
+def _decode_co_units(value: str | None) -> list[str]:
+    decoded = json.loads(value or "[]")
+    if not isinstance(decoded, list) or any(not isinstance(unit, str) for unit in decoded):
+        raise ValueError("stored co_units must be a JSON string array")
+    return decoded
+
+
+def _decode_result_row(row: sqlite3.Row) -> dict:
+    result = dict(row)
+    result["co_units"] = _decode_co_units(result.get("co_units"))
+    review_required = result.get("review_required")
+    if review_required not in (0, 1):
+        raise ValueError("stored review_required must be 0 or 1")
+    result["review_required"] = bool(review_required)
+    return result
+
+
+def _decode_legacy_snapshot(value: str) -> dict:
+    snapshot = json.loads(value)
+    result = snapshot.get("results")
+    if result and "co_units" in result:
+        result["co_units"] = _decode_co_units(result["co_units"])
+    ingested = snapshot.get("ingested")
+    if ingested and "ai_processing_allowed" in ingested:
+        ingested["ai_processing_allowed"] = bool(ingested["ai_processing_allowed"])
+    return snapshot
+
+
 def all_docs() -> list[dict]:
     conn = _connect()
     try:
-        results = {r["doc_id"]: dict(r) for r in conn.execute("select * from results")}
+        results = {
+            row["doc_id"]: _decode_result_row(row)
+            for row in conn.execute("select * from results")
+        }
         ingested = [dict(r) for r in conn.execute("select * from ingested_documents order by created_at, doc_id")]
         authorizations = {
             row["doc_id"]: dict(row)
             for row in conn.execute("select * from agent_access_authorizations")
         }
+        legacy = {
+            row["doc_id"]: _decode_legacy_snapshot(row["payload"])
+            for row in conn.execute(
+                """select snapshot.doc_id, snapshot.payload
+                   from legacy_classification_snapshots snapshot
+                   where snapshot.snapshot_id = (
+                       select max(previous.snapshot_id)
+                       from legacy_classification_snapshots previous
+                       where previous.doc_id = snapshot.doc_id
+                   )"""
+            )
+        }
     finally:
         conn.close()
-    empty = dict.fromkeys(["recipient", "topic", "action", "reason", "steps", "sent_to"])
+    empty = {
+        "recipient": None,
+        "department": None,
+        "division": None,
+        "co_units": [],
+        "confidence": None,
+        "review_required": True,
+        "topic": None,
+        "action": None,
+        "reason": None,
+        "steps": [],
+        "sent_to": None,
+    }
     docs = []
     for row in read_csv(HERE / "docs.csv"):
         doc_id = row["編號"]
@@ -1172,6 +1308,7 @@ def all_docs() -> list[dict]:
             "text": text_file.read_text(encoding="utf-8") if text_file.exists() else None,
             **empty, **results.get(doc_id, {}),
         }
+        doc["legacy_classification"] = legacy.get(doc_id)
         doc["steps"] = json.loads(doc["steps"]) if doc["steps"] else []
         authorization = authorizations.get(doc_id)
         doc["agent_access_decision"] = authorization["decision"] if authorization else "pending"
@@ -1198,6 +1335,7 @@ def all_docs() -> list[dict]:
             "sent_to": None,
             **results.get(row["doc_id"], {}),
         })
+        row["legacy_classification"] = legacy.get(row["doc_id"])
         row["steps"] = json.loads(row["steps"]) if row["steps"] else []
         authorization = authorizations.get(row["doc_id"])
         row["agent_access_decision"] = authorization["decision"] if authorization else "pending"

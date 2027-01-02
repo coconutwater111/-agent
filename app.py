@@ -379,6 +379,8 @@ def decide_agent_authorizations(body: AgentAccessDecision, request: Request):
         raise HTTPException(400, "decision 必須是 allow 或 deny。")
     if len(body.doc_ids) != len(set(body.doc_ids)):
         raise HTTPException(400, "同一筆批次不可重複包含公文。")
+    if len(body.doc_ids) != 1:
+        raise HTTPException(400, "Agent 讀取授權必須逐筆決定，每次只能選一份公文。")
 
     documents = auth.visible_documents(principal)
     by_id = {document["id"]: document for document in documents}
@@ -427,7 +429,8 @@ def classification_status(request: Request):
     principal = auth.require_principal(request)
     documents = auth.visible_documents(principal)
     fields = (
-        "id", "recipient", "topic", "action", "reason", "evidence",
+        "id", "recipient", "department", "division", "co_units", "confidence",
+        "review_required", "topic", "action", "reason", "evidence",
         "responsibility_basis", "uncertainty", "steps", "sent_to",
         "review_status", "classification_status", "classification_detail",
     )

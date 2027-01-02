@@ -22,6 +22,18 @@ class FrontendContractTests(unittest.TestCase):
         first_unit_membership = source.index("units.includes(askUnit)", payload_read)
         self.assertLess(payload_read, first_unit_membership)
 
+    def test_agent_authorization_ui_posts_individual_decisions_and_labels_archived_values(self):
+        source = (Path(__file__).resolve().parents[1] / "index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('api("/api/agent-authorizations", { doc_ids: [docId], decision, reason })', source)
+        self.assertIn('submitAgentAuthorization(item.id, "allow")', source)
+        self.assertIn('submitAgentAuthorization(item.id, "deny")', source)
+        self.assertNotIn("全選待授權公文", source)
+        self.assertIn("僅歷史，不是目前結果", source)
+        self.assertIn("重設前歷史（不是目前結果）", source)
+        self.assertIn("檢視原文與重設前歷史", source)
+
 
 if __name__ == "__main__":
     unittest.main()
