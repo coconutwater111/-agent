@@ -165,6 +165,14 @@ function say(text, error = false) {
   $("#message").className = error ? "error" : "";
 }
 
+function validateDataPayload(payload) {
+  if (!payload || !Array.isArray(payload.docs) || !Array.isArray(payload.units)
+      || !Array.isArray(payload.groups)) {
+    throw new Error("後端 /api/data 回應格式不相容（需包含 docs、units、groups 陣列）；請確認前後端版本一致。");
+  }
+  return payload;
+}
+
 function clearAccountView() {
   currentUser = null;
   docs = [];
@@ -219,7 +227,7 @@ async function initializeApp() {
     currentUser = status.authenticated ? status : null;
     drawAuthControls();
     if (currentUser) {
-      ({ docs, units, groups } = await api("/api/data"));
+      ({ docs, units, groups } = validateDataPayload(await api("/api/data")));
       person = currentUser.role === "teacher" ? currentUser.person : CLERK;
       selectedUnit = null;
       modelUrl = currentUser.role === "teacher" ? "" : (await api("/api/model-info")).model_url;

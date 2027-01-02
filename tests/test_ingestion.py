@@ -565,6 +565,8 @@ class IngestionTests(unittest.TestCase):
         payload = listing.json()
         self.assertEqual(listing.status_code, 200, listing.text)
         self.assertEqual(payload["units"], list(data.UNITS))
+        self.assertIsInstance(payload["docs"], list)
+        self.assertIsInstance(payload["groups"], list)
         self.assertNotIn("教學組長", payload["units"])
         self.assertEqual({group["unit"] for group in payload["groups"]}, set(data.UNITS))
         self.assertEqual(data.get_doc("D007")["recipient"], "教學組長")

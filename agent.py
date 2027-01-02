@@ -82,7 +82,7 @@ def _post_cache_erase() -> dict:
     try:
         response = httpx.post(
             CACHE_URL,
-            params={"model": MODEL_NAME},
+            json={"model": MODEL_NAME},
             timeout=10,
         )
         response.raise_for_status()
