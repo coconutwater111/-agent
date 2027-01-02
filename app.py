@@ -26,6 +26,8 @@ _LOGGER = logging.getLogger(__name__)
 def _classify_authorized_document(doc_id: str) -> None:
     try:
         result = agent.assign(doc_id)
+        if result.get("recipient") and result["recipient"] not in data.UNITS:
+            raise agent.AgentError("初分結果包含不在目前名錄中的單位；已停止保存並交由人工處理。")
         data.save(doc_id, **{
             **result,
             "steps": json.dumps(result["steps"], ensure_ascii=False),
@@ -184,7 +186,7 @@ def find(doc_id: str) -> dict:
 def assignment_group_counts(documents: list[dict]) -> list[dict]:
     groups = {
         unit: {"unit": unit, "awaiting_count": 0, "confirmed_count": 0}
-        for unit in data.PEOPLE
+        for unit in data.UNITS
     }
     for document in documents:
         sent_to = document.get("sent_to")
@@ -351,7 +353,7 @@ def load(request: Request):
     principal = auth.require_principal(request)
     documents = auth.visible_documents(principal)
     return {
-        "people": list(data.PEOPLE),
+        "units": list(data.UNITS),
         "docs": documents,
         "groups": assignment_group_counts(documents),
     }
@@ -659,7 +661,7 @@ def ask(body: Question, request: Request):
     elif (
         "documents:ask_as_any" in principal.permissions
         and "documents:read_all" in principal.permissions
-        and body.person in data.PEOPLE
+        and body.person in data.UNITS
     ):
         allowed_doc_ids = {
             document["id"] for document in auth.visible_documents(principal)

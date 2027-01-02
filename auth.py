@@ -95,10 +95,10 @@ def create_account(
         raise ValueError("角色必須是 admin、clerk 或 teacher。")
     if role == "teacher":
         if not isinstance(person, str) or not person.strip():
-            raise ValueError("teacher 帳號必須綁定收件人姓名。")
+            raise ValueError("teacher 帳號必須綁定名錄中的收件單位。")
         person = person.strip()
-        if person not in data.PEOPLE:
-            raise ValueError("teacher 帳號必須綁定既有收件人姓名。")
+        if person not in data.UNITS:
+            raise ValueError("teacher 帳號必須綁定名錄中的處室或組別。")
     elif person is not None:
         raise ValueError("只有 teacher 帳號可設定收件人姓名。")
     return data.create_account(

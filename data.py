@@ -7,21 +7,18 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from unit_directory import UNIT_RESPONSIBILITIES
+
 HERE = Path(__file__).parent
 DB = HERE / "demo.db"
 UPLOAD_DIR = HERE / "uploads"
 _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_READY: set[str] = set()
 
-# 收件人與負責的事。要換人、加人，改這裡就好
-PEOPLE = {
-    "教學組長": "課程、課業輔導、教師研習、學科與語文競賽、科學展覽",
-    "註冊組長": "學籍、成績、獎助學金、學雜費減免、升學",
-    "訓育組長": "學生活動、藝文活動、社團、校外教學",
-    "生輔組長": "學生安全、交通安全、防詐騙、性別平等、獎懲",
-    "人事人員": "教職員差勤、出國、福利、訓練、公務員法規",
-    "資訊人員": "資通安全、網路與設備",
-}
+# 目前可供新初分、改派及新帳號使用的收件單位；舊資料不會因此被遷移。
+UNITS = UNIT_RESPONSIBILITIES
+# Keep the old name as a compatibility alias for callers outside this application.
+PEOPLE = UNITS
 TOPICS = ["課程教學", "研習會議", "競賽徵稿", "藝文活動", "獎助學金", "校園安全", "性別平等", "人事", "資訊", "其他"]
 ACTIONS = ["要辦理", "要轉知", "僅知悉"]
 
@@ -1037,7 +1034,7 @@ def record_review(doc_id: str, *, decision: str, recipient: str | None, actor: s
         raise ValueError("review reason is required")
     if decision == "reject" and recipient is not None:
         raise ValueError("reject decision cannot include a recipient")
-    if decision in {"confirm", "reassign"} and recipient not in PEOPLE:
+    if decision in {"confirm", "reassign"} and recipient not in UNITS:
         raise ValueError("recipient must be a configured unit")
 
     now = datetime.now(timezone.utc).isoformat()

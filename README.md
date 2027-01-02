@@ -28,26 +28,21 @@
 
 ### llama-server Slot prompt cache
 
-`agent.clear_cache()` 會以官方原生介面 `POST /slots/{id_slot}?action=erase` 清除指定 slot 的 prompt cache。預設 `CACHE_URL` 是 `http://localhost:8080/slots/0?action=erase`，可用環境變數覆寫；它與 OpenAI 相容 API 的 `MODEL_URL`（預設包含 `/v1`）及 `MODEL_NAME` 分開設定。若使用 router mode 或不同 slot，請將 `CACHE_URL` 設為該伺服器要求的完整 erase URL。
+背景初分與公文問答共用一把 process 內鎖，鎖涵蓋整個模型工具流程，不只是單次 HTTP 請求。每次模型任務開始前，若程式追蹤到 slot 狀態未知或自上次 erase 後曾送過模型請求，就先檢查再清除；程式啟動時狀態視為未知。成功 erase 後才標記為乾淨；每次模型任務結束或失敗後都標記為可能含有前一任務的 prompt。llama-server 的 slot 狀態 API 沒有文件化的「cache 是否非空」欄位，因此是否需要清除由這個程式內 dirty 狀態決定，不從不存在的 server 欄位推測。
 
-只可在已確認目標 slot 閒置後，由可信任的本機程式碼明確呼叫；helper 不會檢查或保留 slot，也沒有公開 Web API，且不會在一般推論後自動執行。不要在任何請求仍使用該 slot 時清除，以免干擾並行推論。此操作只清目標 slot 的 prompt cache，不會釋出或修復活動請求所需的 KV capacity。`--slot-save-path` 是 llama-server 儲存／還原 slot cache 檔案的伺服器端目錄設定；erase 不需要它，它也不是 API base URL 或模型 ID。
+檢查使用官方 `GET /props?model={MODEL_NAME}` 的 `total_slots`，必須等於 1；再讀 `GET /slots?model={MODEL_NAME}`，必須只回傳一個 slot，`id` 必須等於 `CACHE_SLOT_ID`（預設 0），而 `is_processing` 必須明確為 `false`。只有這些檢查通過才呼叫 `POST /slots/{id_slot}?action=erase&model={MODEL_NAME}`，並驗證回應的 `id_slot` 與 `n_erased`。`/props`、`/slots` 不可讀、回應格式不符、多 slot、slot 忙碌或 erase 失敗時，該任務停止，下一個模型提示不會送出。這些檢查、erase 與整個 Agent 操作都受同一把 process 內鎖保護，避免本程式的分類、問答及背景工作互相競態；目前 `start.bat` 使用 Uvicorn 單一 worker，不可改成多 worker 或同時啟動多個 app instance 共用模型服務。模型服務仍須只供此程式使用。
 
-Windows `cmd` 可用 `set "CACHE_URL=http://localhost:8080/slots/0?action=erase"`，WSL 可用 `export CACHE_URL=http://localhost:8080/slots/0?action=erase`。確認 slot 閒置後，從可信任的本機 Python 程式明確呼叫：
+單一 slot 是必要條件：使用 `start_gemma.bat` 時已設定 `--parallel 1 --cache-ram 0`。目前 WSL `llama serve` 顯示 4 slots 時，請自行停止並以相同模型／其他參數重新啟動，加上 `--parallel 1 --cache-ram 0`（或將 `LLAMA_ARG_N_PARALLEL` 設為 `1`，且移除覆蓋它的 `--parallel 4`／`-np 4`）；本次程式修改不會操作或重啟 WSL 服務。啟動後可用 `/props` 確認 `total_slots` 為 1、`/slots` 確認只有一個 slot。`--cache-ram 0` 關閉 server 共用的 RAM prompt cache；不要啟用 `--cache-disk`，因為此流程不清理磁碟 prompt cache。
 
-```python
-from agent import clear_cache
-
-result = clear_cache()
-print(result)  # llama-server returns e.g. {"id_slot": 0, "n_erased": 1745}
-```
-
-成功時回傳 llama-server 的 JSON；HTTP 錯誤會由 `raise_for_status()` 明確拋出。參考 [llama.cpp server API 文件](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) 的 Slot Save/Restore/Erase 章節。
+`MODEL_SERVER_URL` 預設由 `MODEL_URL` 移除結尾 `/v1` 得出；`SLOTS_URL` 預設為 `{MODEL_SERVER_URL}/slots`，`CACHE_URL` 預設為 `{SLOTS_URL}/{CACHE_SLOT_ID}?action=erase`。router mode 的呼叫會帶 `model=MODEL_NAME`；自訂端點時可分別設定這些環境變數，且狀態與 erase URL 必須指向同一服務及同一 slot。`agent.clear_cache()` 也會先驗證單 slot 與 idle 狀態，不是公開 Web API。erase 只清指定 slot 的 prompt cache，不會釋放或修復活動請求的 KV capacity；`--slot-save-path` 是 slot cache 檔案目錄設定，與 erase 無關。參考 [llama.cpp server API 文件](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) 的 `/props`、`/slots` 與 Slot Save/Restore/Erase 章節。
 
 ### 收文匯入（Story 1A）
 
 在「文書組長」畫面可一次選取或拖曳最多 10 個 PDF、DOCX、TXT、PNG、JPEG 或 TIFF 檔案；每檔上限 20 MB、單批上限 50 MB。原始檔保存在 `uploads/`，以 SHA-256 識別及去重；文字擷取、頁面和初分狀態存入 SQLite。OCR/初分不會覆寫原檔。資料庫啟動時只做可重複執行的加欄位遷移與新增表，不會刪除或重建既有資料。
 
 可搜尋收文編號、主旨、發文機關、日期及建議單位，並篩選待處理、Agent 處理中、初分失敗、已有建議、待 OCR、不完整、需人工處理或已傳送項目。文書人員可從單位群組查看待確認與已確認數量，再選取該單位的文件清單及單件詳情。所有新上傳及既有未決公文都只登錄、不送模型，集中在獨立的「Agent 授權」頁；舊資料庫的建議／分派紀錄也會列入待確認，允許後保留既有結果且不重複初分。具備完整公文讀取及初分權限的人員可逐筆或批次選取「允許 Agent 讀取」或「拒絕／機密，不給 Agent」；決策原子寫入並記錄操作人、時間、決定及理由，決策後立即離開待授權清單，且相反決定不能覆蓋。拒絕只封鎖 Agent 讀取，不刪除原始公文。允許即表示人工確認該文件非密件／非限制資料；只有 OCR 與完整性檢查通過後，才會自動排入背景初分並將全文傳送至畫面顯示的 `MODEL_URL`。未授權、待 OCR 或不完整文件不會送出，並留給人工處理。啟動時會復原中斷中的處理狀態，並只掃描已明確允許且符合完整性條件的 pending 文件；原子 claim 防止重複工作。模型失敗保留文件並顯示錯誤，授權人員可重試。初分會顯示逐字原文依據、靜態職掌依據及不確定性；只有建議，不代表正式分派。
+
+初分執行時由 `agent.py` 載入 `unit_directory.py`：模型讀取文件後，以公務事項檢索名錄職掌，程式只接受本次檢索回傳且名錄明列的處室／組別，並驗證單位職掌與公文證據都是逐字摘錄。沒有足夠依據時不提出特定單位；名錄自己標示組名、權責或現行性待確認時，輸出會保留人工覆核提醒。單位名錄取自提供的初分摘要，並非核定分文權責表；部署前仍須由校方確認正式名稱、代碼及現行權責。新帳號、改派和 UI 選項均使用該名錄。程式不會自動遷移既有資料庫內的收件值；不在名錄的歷史值會明確提示為舊值，須人工處理。
 
 實際支援路徑與 OCR、授權及模型失敗分支見 [Story 1A 操作流程](story-1a-flow.md)。
 
@@ -69,7 +64,7 @@ PDF、PNG、JPEG 與 TIFF 收文詳情會逐頁顯示原始頁面影像及對應
 
 角色權限由伺服器從資料庫帳號決定：`admin` 可讀取全部公文、初分、匯入、覆核、對選定收件單位的收文提問及管理帳號；`clerk` 可讀取全部公文、初分、匯入及覆核；`teacher` 只能讀取綁定收件人已收到的公文並對自己的收文提問。teacher 的收件人身分不從請求本文決定。Agent 初分只是建議；確認、拒絕或改派仍需具 `documents:review` 權限、填寫理由，並寫入追加式覆核紀錄。本機帳號只代表此應用程式的管理員指派，不能代替學校正式身分驗證及角色對照。
 
-單位職掌目前取自 `data.PEOPLE` 靜態設定，沒有生效日期或版本管理；建議會附該設定與原文的逐字依據，但不能代表已核實的現行正式職掌。稽核表記錄收件、Agent 讀取授權決定、初分狀態、完整性檢視及覆核操作。
+單位職掌目前取自 `unit_directory.py`，沒有生效日期或版本管理；`data.PEOPLE` 是該名錄的相容性選項映射，不再維護獨立的職稱清單。名錄原始來源註記與個別疑義一併保留；模型輸出仍只是初分建議，且所有正式確認、拒絕或改派都必須由具權限人員留下覆核理由。資料庫中舊帳號綁定及舊收件值不會在啟動時自動改名或刪除；若舊帳號收件值不是現行名錄單位，它仍只會比對原本完全相同的歷史收件值，不能作為新的初分／改派選項。稽核表記錄收件、Agent 讀取授權決定、初分狀態、完整性檢視及覆核操作。
 
 請勿刪除 `demo.db` 或 `uploads/` 來「重設」資料。新增狀態與稽核事件採向後相容遷移，既有資料會保留。
 
@@ -80,13 +75,21 @@ PDF、PNG、JPEG 與 TIFF 收文詳情會逐頁顯示原始頁面影像及對應
 ```
 
 細節在 `golden/結果.csv`，每題會寫哪裡錯。
+此評分資料集包含舊版練習單位名稱；它未隨本次名錄更新，故分派收件人分數不代表新名錄路由驗證。執行評分仍會連接已設定的 Gemma 模型。
+
+執行離線測試（不呼叫模型）：
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests
+```
 
 ## 檔案
 
 | 檔案 | 做什麼 | 可以改嗎 |
 | --- | --- | --- |
 | `agent.py` | 分派與問答 agent | Gemma 工具選擇與建議 |
-| `data.py` | 人員名單、公文、資料庫 | 加法遷移與收文資料 |
+| `unit_directory.py` | 初分候選單位及職掌來源 | 名錄確認後更新 |
+| `data.py` | 單位選項、公文、資料庫 | 加法遷移與收文資料 |
 | `ingestion.py` | 匯入、雜湊去重、原檔保存與文字/OCR 擷取 | 支援格式與完整性狀態 |
 | `app.py`、`index.html` | 網頁後端與畫面 | 匯入、佇列搜尋與檢視 |
 | `golden/`、`run_golden.py` | 練習題的答案與評分 | 不要改 |
