@@ -26,6 +26,23 @@
 
 改了程式要重開 `start.bat`。
 
+### llama-server Slot prompt cache
+
+`agent.clear_cache()` 會以官方原生介面 `POST /slots/{id_slot}?action=erase` 清除指定 slot 的 prompt cache。預設 `CACHE_URL` 是 `http://localhost:8080/slots/0?action=erase`，可用環境變數覆寫；它與 OpenAI 相容 API 的 `MODEL_URL`（預設包含 `/v1`）及 `MODEL_NAME` 分開設定。若使用 router mode 或不同 slot，請將 `CACHE_URL` 設為該伺服器要求的完整 erase URL。
+
+只可在已確認目標 slot 閒置後，由可信任的本機程式碼明確呼叫；helper 不會檢查或保留 slot，也沒有公開 Web API，且不會在一般推論後自動執行。不要在任何請求仍使用該 slot 時清除，以免干擾並行推論。此操作只清目標 slot 的 prompt cache，不會釋出或修復活動請求所需的 KV capacity。`--slot-save-path` 是 llama-server 儲存／還原 slot cache 檔案的伺服器端目錄設定；erase 不需要它，它也不是 API base URL 或模型 ID。
+
+Windows `cmd` 可用 `set "CACHE_URL=http://localhost:8080/slots/0?action=erase"`，WSL 可用 `export CACHE_URL=http://localhost:8080/slots/0?action=erase`。確認 slot 閒置後，從可信任的本機 Python 程式明確呼叫：
+
+```python
+from agent import clear_cache
+
+result = clear_cache()
+print(result)  # llama-server returns e.g. {"id_slot": 0, "n_erased": 1745}
+```
+
+成功時回傳 llama-server 的 JSON；HTTP 錯誤會由 `raise_for_status()` 明確拋出。參考 [llama.cpp server API 文件](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) 的 Slot Save/Restore/Erase 章節。
+
 ### 收文匯入（Story 1A）
 
 在「文書組長」畫面可一次選取或拖曳最多 10 個 PDF、DOCX、TXT、PNG、JPEG 或 TIFF 檔案；每檔上限 20 MB、單批上限 50 MB。原始檔保存在 `uploads/`，以 SHA-256 識別及去重；文字擷取、頁面和初分狀態存入 SQLite。OCR/初分不會覆寫原檔。資料庫啟動時只做可重複執行的加欄位遷移與新增表，不會刪除或重建既有資料。

@@ -16,10 +16,18 @@ import data  # 公文 get_doc()、all_docs()，人員 PEOPLE，選項 TOPICS、A
 
 MODEL_URL = os.getenv("MODEL_URL", "http://localhost:8080/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "ggml-org/gemma-4-12B-it-GGUF:Q4_0")
+CACHE_URL = os.getenv("CACHE_URL", "http://localhost:8080/slots/0?action=erase")
 
 
 class AgentError(RuntimeError):
     """agent 沒辦法完成時丟出，訊息會顯示在畫面上。"""
+
+
+def clear_cache() -> dict:
+    """Erase the configured slot's prompt cache; call only after confirming the slot is idle."""
+    response = httpx.post(CACHE_URL, timeout=10)
+    response.raise_for_status()
+    return response.json()
 
 
 class _ToolFailure(ValueError):
